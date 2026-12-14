@@ -1,0 +1,94 @@
+"""TransportEnv: rooms, boxes that need k agents pushing together, and its scripted expert.
+
+    python tests/test_transport.py
+"""
+import numpy as np
+
+from stable_marl.envs import make, list_envs
+from stable_marl.envs.transport import TransportEnv, TransportExpert
+
+
+def test_registered():
+    assert {'Transport-2x2-v0', 'Transport-3x3-v0'} <= set(list_envs())
+    env = make('Transport-2x2-v0')
+    obs, info = env.reset(seed=0)
+    assert env.num_agents == 2 and len(env.box_needs) == 1
+    assert obs[0]['pixels'].shape == (128, 128, 3) and obs[0]['pixels'].dtype == np.uint8
+    assert env.action_space[0].shape == (2,) and env.state().shape == env.state_space.shape
+    print('  registered: Transport-2x2-v0, Transport-3x3-v0; pixels 128x128x3, 2-D actions')
+
+
+def test_layouts():
+    for rooms in ((2, 2), (3, 3)):
+        env = TransportEnv(rooms=rooms, agents=2)
+        for seed in range(20):
+            env.reset(seed=seed)
+            assert len(env.doors) == env.num_rooms - 1                       # a spanning tree: every room reachable
+            assert all(np.isfinite(env.route(env.room_centre(r), env.zone)[0]) for r in range(env.num_rooms))
+            assert env.room_at(env.box_pos[0]) != env.zone_room
+            assert len({env.room_at(p) for p in env.agent_pos}) == 2           # 'apart'
+    env = TransportEnv(); env.reset(seed=3); s = env.state(); env.reset(seed=3)
+    assert np.allclose(s, env.state())                                         # the seed decides everything
+    a, b = TransportEnv(agents=2), TransportEnv(agents=4, boxes=(2,))
+    a.reset(seed=4); b.reset(seed=4)
+    assert np.allclose(a.zone, b.zone) and np.allclose(a.box_pos, b.box_pos)    # the layout ignores the number of agents
+    print('  layouts: spanning trees, boxes outside the zone room, agents apart, reproducible (40 layouts)')
+
+
+def _push(n, needs=2):
+    "Move the box (needing `needs` agents) along x with `n` agents behind it for 20 steps: how far it goes."
+    env = TransportEnv(agents=3, boxes=(needs,)); env.reset(seed=0)
+    b, h = env.box_pos[0], env.box_size / 2 + env.agent_radius + 0.002
+    for a in range(n): env.agent_bodies[a].position = tuple(b + [-h, (a - (n - 1) / 2) * 0.085])
+    x0 = env.box_pos[0][0]
+    for _ in range(20): env.step({a: np.array([1.0 if a < n else 0.0, 0.0]) for a in range(3)})
+    return env.box_pos[0][0] - x0
+
+
+def test_friction():
+    assert _push(1, needs=2) < 0.02 and _push(2, needs=2) > 0.2
+    assert _push(2, needs=3) < 0.02
+    assert _push(1, needs=1) > 0.2
+    print(f'  friction: box for 2 moves {_push(1):.3f} with one agent, {_push(2):.2f} with two; box for 3 stays with two')
+
+
+def test_views():
+    env = TransportEnv()
+    obs, _ = env.reset(seed=0)
+    S = env.image_size
+    for a in range(2):
+        assert tuple(obs[a]['pixels'][S // 2, S // 2]) == env_colour(a)          # the agent is at the centre
+    other = 1 - np.arange(2)                                                       # 'apart': the other agent is hidden
+    assert not any((obs[a]['pixels'] == env_colour(other[a])).all(-1).any() for a in range(2))
+    seen = TransportEnv(see='all'); o, _ = seen.reset(seed=0)
+    assert (o[0]['pixels'] != obs[0]['pixels']).any()
+    print('  views: each agent at its image centre; the other, in another room, hidden')
+
+
+def env_colour(a):
+    from stable_marl.envs.transport.env import AGENT_COLOURS
+    return AGENT_COLOURS[a]
+
+
+def test_expert():
+    env, done = TransportEnv(), []
+    for seed in range(20):
+        policy = TransportExpert(seed=seed); env.reset(seed=seed)
+        for t in range(env.max_steps):
+            _, _, term, trunc, _ = env.step(dict(enumerate(policy.act(env))))
+            if term[0] or trunc[0]: break
+        done.append(term[0])
+    assert sum(done) >= 18, done
+    for behaviour in ('noisy', 'random'):
+        policy = TransportExpert(weights={behaviour: 1}, seed=0); env.reset(seed=0)
+        for _ in range(20): env.step(dict(enumerate(policy.act(env))))
+    print(f'  expert: delivered in {sum(done)} of 20 layouts (2 agents, one box for 2); noisy and random run')
+
+
+if __name__ == '__main__':
+    test_registered()
+    test_layouts()
+    test_friction()
+    test_views()
+    test_expert()
+    print('All transport tests passed.')

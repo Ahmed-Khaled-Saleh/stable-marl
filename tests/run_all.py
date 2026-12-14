@@ -30,6 +30,7 @@ TESTS = [
     ('world / data', ['test_world.py']),
     ('variations / goals', ['test_variations.py']),
     ('room maze', ['test_roommaze.py']),
+    ('transport', ['test_transport.py']),
     ('planning', ['test_planning.py']),
     ('world models', ['test_wm.py']),
     ('gcrl baselines', ['test_gcrl.py']),
