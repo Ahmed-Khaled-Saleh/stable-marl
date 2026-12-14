@@ -19,7 +19,7 @@ from ...types import AgentID
 
 # %% auto #0
 __all__ = ['AGENT_COLOURS', 'BOX_COLOURS', 'FLOOR', 'WALL', 'HIDDEN', 'ZONE', 'GATE', 'SWITCH', 'SWITCH_EDGE', 'SWITCH_ON',
-           'SWITCH_RIM', 'TransportEnv']
+           'SWITCH_RIM', 'ROLES', 'TransportEnv']
 
 # %% ../../../nbs/envs/transport/00_env.ipynb #9a72ef21
 AGENT_COLOURS = [(220, 50, 50), (40, 100, 220), (150, 60, 190), (40, 140, 60), (230, 180, 20), (230, 100, 170)]
@@ -28,6 +28,7 @@ FLOOR, WALL, HIDDEN, ZONE = (235, 235, 235), (30, 30, 30), (110, 110, 110), (165
 GATE = (0, 115, 115)                                    # a shut gate: dark teal, unlike any agent or box
 SWITCH, SWITCH_EDGE, SWITCH_ON = (175, 230, 230), GATE, (0, 205, 205)   # the switch plate: light cyan with the gate's colour
 SWITCH_RIM = 0.025                                      # as its edge (world units); bright cyan when pressed
+ROLES = ('none', 'push', 'wait', 'switch')              # a policy's roles, as recorded in the info (`intent_role`)
 
 
 def _distance_to_path(p, path) -> float:
@@ -368,12 +369,27 @@ class TransportEnv(MultiAgentEnv):
         self.step_count = 0
         self._static_map()
         self._update_gate()
+        self._intent = None
         info = {'delivered': 0, 'success': False, **({'gate_open': self.gate_open} if self.gate else {})}
-        return self._observations(), {a: dict(info) for a in range(self.num_agents)}
+        return self._observations(), {a: {**info, **self._intent_info(a)} for a in range(self.num_agents)}
+
+    def record_intent(self, intent: dict):
+        "Store a policy's intent for the action it is about to take (e.g. `TransportExpert.intent`): the next step's info carries it."
+        self._intent = intent
+
+    def _intent_info(self, a) -> dict:
+        "Agent a's recorded intent as numbers: role (index in `ROLES`, -1: none recorded), box (-1: none), waypoint and slot (nan: none)."
+        it = (self._intent or {}).get(a)
+        nan2 = np.full(2, np.nan, np.float32)
+        if it is None: return {'intent_role': -1, 'intent_box': -1, 'intent_waypoint': nan2, 'intent_slot': nan2.copy()}
+        vec = lambda k: np.asarray(it[k], np.float32).reshape(2) if k in it else nan2.copy()
+        return {'intent_role': ROLES.index(it['role']), 'intent_box': int(it.get('box', -1)),
+                'intent_waypoint': vec('waypoint'), 'intent_slot': vec('slot')}
 
     def step(self, actions: dict[AgentID, Any]):
         for a, (body, control) in enumerate(zip(self.agent_bodies, self.controls)):
             u = np.asarray(actions[a], np.float64).reshape(2)
+            if not np.isfinite(u).all(): u = np.zeros(2)                      # nan or inf: no move (it would corrupt the physics)
             u = np.clip(u, -1, 1); n = np.linalg.norm(u)
             if n > 1: u = u / n
             control.position = body.position                                 # drive the agent at velocity speed * u
@@ -394,8 +410,10 @@ class TransportEnv(MultiAgentEnv):
         agents = range(self.num_agents)
         info = {'delivered': int(self.delivered.sum()), 'success': success}
         if self.gate: self._update_gate(); info['gate_open'] = self.gate_open
+        infos = {a: {**info, **self._intent_info(a)} for a in agents}         # the intent behind this step's actions
+        self._intent = None
         return (self._observations(), {a: reward for a in agents}, {a: success for a in agents},
-                {a: trunc for a in agents}, {a: dict(info) for a in agents})
+                {a: trunc for a in agents}, infos)
 
     # --- images ----------------------------------------------------------------------------------------------
     def _canvas(self, ppu, origin, W, H) -> dict:

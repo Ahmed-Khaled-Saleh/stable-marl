@@ -172,6 +172,49 @@ def test_gate():
     assert waited > 0 and late >= 10, (waited, late)
 
 
+def test_bad_actions():
+    env = TransportEnv(boxes=(1,), gate=True); env.reset(seed=0); before = env.agent_pos.copy()
+    env.step({0: np.array([np.nan, 0.5]), 1: np.array([np.inf, -np.inf])})          # taken as no move
+    assert np.isfinite(env.agent_pos).all() and np.abs(env.agent_pos - before).max() < 1e-6
+    env.step({0: np.array([5.0, 5.0]), 1: np.zeros(2)})                             # capped at norm 1
+    assert np.linalg.norm(env.agent_vel[0]) <= env.speed * 1.1
+    print('  bad actions: nan / inf are no move, large ones capped')
+
+
+def test_pool_and_intent():
+    import tempfile, os, h5py
+    from stable_marl.envs.transport.env import ROLES
+    from stable_marl.policy import ExpertPolicy
+    from stable_marl.world.world import World
+    assert isinstance(TransportExpert(), ExpertPolicy)
+    envs = [TransportEnv(boxes=(1,), gate=True) for _ in range(2)]; alone = [TransportEnv(boxes=(1,), gate=True) for _ in range(2)]
+    shared, own = TransportExpert(seed=0), [TransportExpert(seed=0), TransportExpert(seed=0)]
+    for e, r, s in zip(envs, alone, (1, 2)): e.reset(seed=s); r.reset(seed=s)
+    for t in range(120):                                                         # one policy, two envs, in turn
+        for e, r, p in zip(envs, alone, own):
+            e.step(dict(enumerate(shared.act(e)))); r.step(dict(enumerate(p.act(r))))
+        assert all(np.array_equal(e.agent_pos, r.agent_pos) for e, r in zip(envs, alone)), t
+    env = TransportEnv(boxes=(1,), gate=True); pol = TransportExpert(seed=5); _, info = env.reset(seed=11)
+    assert info[0]['intent_role'] == -1 and np.isnan(info[0]['intent_waypoint']).all()
+    for t in range(40):                                                          # step t's info: the intent behind action t
+        a = pol.act(env); want = {k: dict(v) for k, v in pol.intent(env).items()}
+        _, _, _, _, info = env.step(dict(enumerate(a)))
+        assert all(info[g]['intent_role'] == ROLES.index(want[g]['role']) for g in range(2))
+    _, _, _, _, info = env.step({0: np.zeros(2), 1: np.zeros(2)})               # no policy recorded: -1
+    assert info[0]['intent_role'] == -1
+    w = World('TransportGate-2x2-v0', num_envs=2); w.set_policy(TransportExpert(seed=0))
+    d = tempfile.mkdtemp(); path = os.path.join(d, 'ds.h5'); w.collect(path, episodes=4, seed=0, progress=False)
+    with h5py.File(path) as f:
+        L, O = f['ep_len'][:], f['ep_offset'][:]
+        assert {'intent_role', 'intent_box', 'intent_waypoint', 'intent_slot'} <= set(f.keys())
+        for e in range(len(L)):
+            role, act = f['intent_role'][O[e]:O[e] + L[e]], f['action'][O[e]:O[e] + L[e]]
+            assert (role[:-1] >= 0).all() and (role[-1] == -1).all() and np.isnan(act[-1]).all()   # aligned with the action
+        succ = sum(bool(f['success'][O[e] + L[e] - 1].all()) for e in range(len(L)))
+    assert succ >= 3, succ
+    print(f'  pool and intent: one expert drives a pool exactly as alone; World.collect stores the intent, aligned with the action; delivered {succ} of 4')
+
+
 def env_colour(a):
     from stable_marl.envs.transport.env import AGENT_COLOURS
     return AGENT_COLOURS[a]
@@ -202,4 +245,6 @@ if __name__ == '__main__':
     test_door_positions()
     test_expert()
     test_gate()
+    test_bad_actions()
+    test_pool_and_intent()
     print('All transport tests passed.')

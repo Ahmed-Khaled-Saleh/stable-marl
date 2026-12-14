@@ -397,8 +397,10 @@ def collect(
             for i, _ in self._run_iter(episodes, seed=seed, options=options, mode='auto', on_step=on_step):
                 episode = {col: np.stack(rows) for col, rows in buffers[i].items()}
                 buffers[i].clear()
-                if 'action' in episode:   # action taken at each step: the reset's nan moves last
-                    episode['action'] = np.roll(episode['action'], -1, axis=0)
+                for col in [c for c in episode if c == 'action' or c.startswith('intent_')]:
+                    # the action taken at each step, and the intent behind it (both come with the next step's info):
+                    # the reset's nan moves last
+                    episode[col] = np.roll(episode[col], -1, axis=0)
                 # yielded before the env's reset: it still holds the episode that just ended
                 ep_data_fn = getattr(self.envs.envs[i].unwrapped, 'get_episode_data', None)
                 extra = ep_data_fn() if ep_data_fn is not None else None

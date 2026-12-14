@@ -8,8 +8,11 @@ Docs: https://Ahmed-Khaled-Saleh.github.io/stable-marl/envs/transport/expert.htm
 from __future__ import annotations
 
 import math
+import weakref
 
 import numpy as np
+
+from ...policy import ExpertPolicy
 
 # %% auto #0
 __all__ = ['TransportExpert']
@@ -31,7 +34,7 @@ def _blocked(p, q, centre, angle, half):
     return True
 
 # %% ../../../nbs/envs/transport/01_expert.ipynb #27023b4a
-class TransportExpert:
+class TransportExpert(ExpertPolicy):
     "Teams of agents fetch the boxes: each box gets the agents it needs (nearest first), who meet behind it and push it home; with a gate, one agent holds its switch."
     BEHAVIOURS = ('expert', 'noisy', 'random')
 
@@ -42,18 +45,21 @@ class TransportExpert:
         seed: int | None = None, # Seed of the policy's randomness
         lead: float | tuple = (-0.6, 0.6), # With a gate: the holder sets off when the box is this much closer to the gate than it is to the switch (a range: drawn per episode; below 0 it is late)
     ):
-        self.lead = lead
+        super().__init__()
+        self.lead, self.seed = lead, seed
         self.weights = weights or {'expert': 1.0}
         self.noise, self.rng = noise, np.random.default_rng(seed)
-        self._episodes = {}
+        self._episodes = weakref.WeakKeyDictionary()                         # per env: one policy can drive a pool of envs
 
     def _episode(self, env):
-        key = (id(env), id(env.space))
-        if key not in self._episodes:
+        "This env's episode state, new when the env has been reset (a new physics space)."
+        state = self._episodes.get(env)
+        if state is None or state['space'] is not env.space:
             names = list(self.weights); p = np.array([self.weights[n] for n in names], float)
-            self._episodes = {key: {'behaviour': names[int(self.rng.choice(len(names), p=p / p.sum()))],
-                                    'teams': None, 'delivered': None, 'pushing': {}, 'crossing': {}, 'walk': np.zeros((env.num_agents, 2))}}
-        return self._episodes[key]
+            state = {'space': env.space, 'behaviour': names[int(self.rng.choice(len(names), p=p / p.sum()))],
+                     'teams': None, 'delivered': None, 'pushing': {}, 'crossing': {}, 'walk': np.zeros((env.num_agents, 2))}
+            self._episodes[env] = state
+        return state
 
     def _assign(self, env, state):
         "Teams: for each box still out (most demanding first), the nearest agents not yet in a team."
@@ -201,12 +207,14 @@ class TransportExpert:
         v = sum(close); n = np.linalg.norm(v)
         return v / n if n > 1e-6 else np.zeros(2)
 
-    def act(self, env) -> list:
+    def act(self, env) -> np.ndarray:
+        "The agents' actions (num_agents, 2); the intent behind them is recorded in the env (its next info), except for 'random'."
         state = self._episode(env)
         if state['behaviour'] == 'random':                                    # a smooth random walk
             state['walk'] = 0.8 * state['walk'] + 0.6 * self.rng.normal(size=state['walk'].shape)
-            return [np.clip(w, -1, 1).astype(np.float32) for w in state['walk']]
+            return np.clip(state['walk'], -1, 1).astype(np.float32)
         intent = self.intent(env)
+        if hasattr(env, 'record_intent'): env.record_intent(intent)
         actions = []
         step = env.speed * env.dt
         ready = {}
@@ -243,4 +251,4 @@ class TransportExpert:
             if state['behaviour'] == 'noisy': u = u + self.rng.normal(0, self.noise, 2)
             n = np.linalg.norm(u)
             out.append((u / n if n > 1 else u).astype(np.float32))
-        return out
+        return np.stack(out)
