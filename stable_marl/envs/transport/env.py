@@ -34,7 +34,8 @@ class TransportEnv(MultiAgentEnv):
         boxes: tuple = (2,), # How many agents each box needs pushing together before it moves: one entry per box
         rooms: tuple = (2, 2), # Rooms: (rows, columns)
         room_size: float = 1.2, # Side of a room
-        tiles: int = 4, # A wall between two rooms is `tiles` doorway widths long; a doorway is one of them, never at the ends
+        door_width: float = 0.3, # Width of a doorway
+        door_margin: float = 0.35, # Least distance from a doorway's centre to the ends of its wall (doorways sit anywhere between)
         extra_doors: int = 0, # Doorways beyond the spanning tree (0: exactly one route between two rooms)
         wall: float = 0.05, # Wall thickness
         box_size: float = 0.16, # Side of a (square) box
@@ -47,25 +48,31 @@ class TransportEnv(MultiAgentEnv):
         image_size: int = 128, # Side of each agent's image, in pixels
         view: float = 1.4, # Side of the square each agent's image shows, centred on the agent (world units)
         see: str = 'room', # 'room': an agent sees only the room(s) it is in, the rest is grey; 'all': no walls block the view
+        global_view: bool = False, # Also give each agent 'global': the whole map, nothing hidden (e.g. for a centralized model)
+        global_size: int | None = None, # Side of the 'global' image, in pixels (default: `image_size`)
         dt: float = 0.1, # Time per step (one action)
         substeps: int = 10, # Physics steps per step
         max_steps: int = 300, # Step limit (truncation)
     ):
         assert all(1 <= k <= agents for k in boxes), f"every box needs between 1 and {agents} agents: {boxes}"
         assert spawn in ('apart', 'anywhere', 'same_room') and see in ('room', 'all')
+        assert door_width / 2 + wall <= door_margin <= room_size / 2, f"door_margin must be in [{door_width / 2 + wall}, {room_size / 2}]"
         self.num_agents, self.box_needs = agents, tuple(int(k) for k in boxes)
-        self.rooms, self.room_size, self.tiles, self.extra_doors, self.wall = tuple(rooms), room_size, tiles, extra_doors, wall
+        self.rooms, self.room_size, self.extra_doors, self.wall = tuple(int(r) for r in rooms), room_size, extra_doors, wall
+        self.door_width, self.door_margin = door_width, door_margin
         self.box_size, self.agent_radius, self.speed, self.push_force, self.box_mass = box_size, agent_radius, speed, push_force, box_mass
         self.zone_size, self.spawn, self.image_size, self.view, self.see = zone_size, spawn, image_size, view, see
+        self.global_view, self.global_size = global_view, global_size or image_size
         self.dt, self.substeps, self.max_steps = dt, substeps, max_steps
-        self.door_width = room_size / tiles
-        self.width, self.height = rooms[1] * room_size, rooms[0] * room_size
+        self.width, self.height = self.rooms[1] * room_size, self.rooms[0] * room_size
         self.ppu = image_size / view                                          # pixels per world unit
         S = image_size
-        self.observation_space = spaces.Dict({a: spaces.Dict({
-            'pixels': spaces.Box(0, 255, (S, S, 3), np.uint8),
-            'position': spaces.Box(-np.inf, np.inf, (2,), np.float32),
-            'velocity': spaces.Box(-np.inf, np.inf, (2,), np.float32)}) for a in range(agents)})
+        G = self.global_size
+        obs = lambda: {'pixels': spaces.Box(0, 255, (S, S, 3), np.uint8),
+                       'position': spaces.Box(-np.inf, np.inf, (2,), np.float32),
+                       'velocity': spaces.Box(-np.inf, np.inf, (2,), np.float32),
+                       **({'global': spaces.Box(0, 255, (G, G, 3), np.uint8)} if global_view else {})}
+        self.observation_space = spaces.Dict({a: spaces.Dict(obs()) for a in range(agents)})
         self.action_space = spaces.Dict({a: spaces.Box(-1, 1, (2,), np.float32) for a in range(agents)})
         self.space = None
 
@@ -109,12 +116,12 @@ class TransportEnv(MultiAgentEnv):
         for e in rng.permutation(len(others))[:self.extra_doors]: edges.add(others[e])
         self.doors = []                                                       # (room a, room b, centre, normal a -> b)
         for a, b in sorted(edges):
-            slot = int(rng.integers(1, self.tiles - 1))
+            offset = float(rng.uniform(self.door_margin, self.room_size - self.door_margin))   # anywhere along the wall
             ra, ca = divmod(a, C)
             if b == a + 1:                                                    # a wall at x = (ca + 1) * room_size
-                centre, normal = np.array([(ca + 1) * self.room_size, ra * self.room_size + (slot + 0.5) * self.door_width]), np.array([1.0, 0.0])
+                centre, normal = np.array([(ca + 1) * self.room_size, ra * self.room_size + offset]), np.array([1.0, 0.0])
             else:                                                             # a wall at y = (ra + 1) * room_size
-                centre, normal = np.array([ca * self.room_size + (slot + 0.5) * self.door_width, (ra + 1) * self.room_size]), np.array([0.0, 1.0])
+                centre, normal = np.array([ca * self.room_size + offset, (ra + 1) * self.room_size]), np.array([0.0, 1.0])
             self.doors.append((a, b, centre, normal))
         self.zone_room = int(rng.integers(self.num_rooms))
         self.zone = self._random_point(rng, self.zone_room, self.zone_size / 2 + 0.05)
@@ -281,49 +288,63 @@ class TransportEnv(MultiAgentEnv):
                 {a: trunc for a in agents}, {a: dict(info) for a in agents})
 
     # --- images ----------------------------------------------------------------------------------------------
-    def _static_map(self):
-        "The floor, walls and zone, drawn once per layout, with `view / 2` of margin all round; and each pixel's room."
-        ppu, m = self.ppu, self.view / 2 + 0.1
-        self._origin = np.array([-m, self.height + m])                        # world coordinates of pixel (0, 0)
-        W, H = int(math.ceil((self.width + 2 * m) * ppu)), int(math.ceil((self.height + 2 * m) * ppu))
-        xs = self._origin[0] + (np.arange(W) + 0.5) / ppu
-        ys = self._origin[1] - (np.arange(H) + 0.5) / ppu
+    def _canvas(self, ppu, origin, W, H) -> dict:
+        "A drawing surface: pixel (0, 0) at world `origin` (top left), `ppu` pixels per unit; floor, walls and zone drawn."
+        xs = origin[0] + (np.arange(W) + 0.5) / ppu
+        ys = origin[1] - (np.arange(H) + 0.5) / ppu
         X, Y = np.meshgrid(xs, ys)
         inside = (X >= 0) & (X < self.width) & (Y >= 0) & (Y < self.height)
         room = (np.floor(Y / self.room_size) * self.rooms[1] + np.floor(X / self.room_size)).astype(int)
-        self._room_map = np.where(inside, room, -1)
         img = np.empty((H, W, 3), np.uint8); img[:] = HIDDEN; img[inside] = FLOOR
-        z = (np.abs(X - self.zone[0]) <= self.zone_size / 2) & (np.abs(Y - self.zone[1]) <= self.zone_size / 2)
-        img[z] = ZONE
+        img[(np.abs(X - self.zone[0]) <= self.zone_size / 2) & (np.abs(Y - self.zone[1]) <= self.zone_size / 2)] = ZONE
+        h = self.wall / 2
         for (x0, y0), (x1, y1) in self._walls():
-            h = self.wall / 2
             img[(X >= min(x0, x1) - h) & (X <= max(x0, x1) + h) & (Y >= min(y0, y1) - h) & (Y <= max(y0, y1) + h)] = WALL
-        self._background, self._X, self._Y = img, X, Y
+        return {'ppu': ppu, 'origin': np.asarray(origin, float), 'X': X, 'Y': Y, 'background': img,
+                'rooms': np.where(inside, room, -1)}
 
-    def _pixel(self, p):
-        return int((p[0] - self._origin[0]) * self.ppu), int((self._origin[1] - p[1]) * self.ppu)   # (col, row)
+    def _static_map(self):
+        "The canvases, drawn once per layout: the map with `view / 2` of margin all round (for the agents' views); the global view."
+        m = self.view / 2 + 0.1
+        W, H = int(math.ceil((self.width + 2 * m) * self.ppu)), int(math.ceil((self.height + 2 * m) * self.ppu))
+        self._local = self._canvas(self.ppu, (-m, self.height + m), W, H)
+        G, side = self.global_size, max(self.width, self.height) + 2 * self.wall
+        ppu = G / side                                                        # the whole map, centred in a square
+        self._global = self._canvas(ppu, ((self.width - side) / 2, (self.height + side) / 2), G, G)
 
-    def render_map(self) -> np.ndarray:
-        "The whole map with the boxes and agents, nothing hidden (H, W, 3)."
-        img = self._background.copy()
-        ppu = self.ppu
+    @staticmethod
+    def _pixel(canvas, p):
+        o, ppu = canvas['origin'], canvas['ppu']
+        return int((p[0] - o[0]) * ppu), int((o[1] - p[1]) * ppu)            # (col, row)
+
+    def _draw(self, canvas) -> np.ndarray:
+        "The canvas with the boxes and agents on it."
+        img, X, Y, ppu = canvas['background'].copy(), canvas['X'], canvas['Y'], canvas['ppu']
         for i, (body, *_) in enumerate(self.box_bodies):
             if self.delivered[i]: continue
             c, a, h = np.array(body.position), body.angle, self.box_size / 2
             R = int(math.ceil(h * 1.5 * ppu)) + 1
-            col, row = self._pixel(c)
+            col, row = self._pixel(canvas, c)
             r0, r1, c0, c1 = max(row - R, 0), row + R + 1, max(col - R, 0), col + R + 1
-            dx, dy = self._X[r0:r1, c0:c1] - c[0], self._Y[r0:r1, c0:c1] - c[1]
+            dx, dy = X[r0:r1, c0:c1] - c[0], Y[r0:r1, c0:c1] - c[1]
             u = dx * math.cos(a) + dy * math.sin(a); v = -dx * math.sin(a) + dy * math.cos(a)
             img[r0:r1, c0:c1][(np.abs(u) <= h) & (np.abs(v) <= h)] = BOX_COLOURS.get(self.box_needs[i], (120, 30, 30))
         for i, body in enumerate(self.agent_bodies):
             c, r = np.array(body.position), self.agent_radius
             R = int(math.ceil(r * ppu)) + 1
-            col, row = self._pixel(c)
+            col, row = self._pixel(canvas, c)
             r0, r1, c0, c1 = max(row - R, 0), row + R + 1, max(col - R, 0), col + R + 1
-            d2 = (self._X[r0:r1, c0:c1] - c[0]) ** 2 + (self._Y[r0:r1, c0:c1] - c[1]) ** 2
-            img[r0:r1, c0:c1][d2 <= r * r] = AGENT_COLOURS[i % len(AGENT_COLOURS)]
+            d2 = (X[r0:r1, c0:c1] - c[0]) ** 2 + (Y[r0:r1, c0:c1] - c[1]) ** 2
+            img[r0:r1, c0:c1][d2 <= max(r, 0.6 / ppu) ** 2] = AGENT_COLOURS[i % len(AGENT_COLOURS)]   # at least a pixel
         return img
+
+    def render_map(self) -> np.ndarray:
+        "The whole map at the agents' scale, with margin, nothing hidden (H, W, 3)."
+        return self._draw(self._local)
+
+    def global_image(self) -> np.ndarray:
+        "The whole map in a `global_size` square, nothing hidden: what a centralized model would see."
+        return self._draw(self._global)
 
     def visible_rooms(self, a: int) -> set:
         "The rooms agent `a` sees: the one it is in, and the next one when it stands in a doorway."
@@ -332,15 +353,18 @@ class TransportEnv(MultiAgentEnv):
 
     def _observations(self):
         full, S = self.render_map(), self.image_size
+        world = self.global_image() if self.global_view else None
         out = {}
         for a, body in enumerate(self.agent_bodies):
-            col, row = self._pixel(body.position)
+            col, row = self._pixel(self._local, body.position)
             r0, c0 = row - S // 2, col - S // 2
             img = full[r0:r0 + S, c0:c0 + S].copy()
             if self.see == 'room':
-                img[~np.isin(self._room_map[r0:r0 + S, c0:c0 + S], list(self.visible_rooms(a)))] = HIDDEN
+                img[~np.isin(self._local['rooms'][r0:r0 + S, c0:c0 + S], list(self.visible_rooms(a)))] = HIDDEN
             out[a] = {'pixels': img, 'position': np.array(body.position, np.float32),
                       'velocity': np.array(body.velocity, np.float32)}
+            if world is not None: out[a]['global'] = world
         return out
 
-    def render(self): return self.render_map()
+    def render(self): return self.global_image()
+

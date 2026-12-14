@@ -65,6 +65,31 @@ def test_views():
     print('  views: each agent at its image centre; the other, in another room, hidden')
 
 
+def test_global_view():
+    env = TransportEnv(global_view=True, global_size=96)
+    obs, _ = env.reset(seed=2)
+    assert env.observation_space[0]['global'].shape == obs[0]['global'].shape == (96, 96, 3)
+    assert (obs[0]['global'] == obs[1]['global']).all() and (obs[0]['global'] == env.render()).all()
+    assert all((obs[0]['global'] == env_colour(a)).all(-1).any() for a in range(2))   # both agents, though in different rooms
+    assert 'global' not in TransportEnv().reset(seed=2)[0][0]                 # off by default
+    big = TransportEnv(rooms=(3, 3), global_view=True); o, _ = big.reset(seed=0)
+    assert o[0]['global'].shape == (128, 128, 3) and all((o[0]['global'] == env_colour(a)).all(-1).any() for a in range(2))
+    print('  global view: the whole map, the same for every agent, every agent in it (2x2 and 3x3)')
+
+
+def test_door_positions():
+    env, offsets = TransportEnv(), set()
+    for seed in range(50):
+        env.reset(seed=seed)
+        for a, b, c, n in env.doors:
+            along = c[1] % env.room_size if n[0] else c[0] % env.room_size     # position along its wall
+            assert env.door_margin - 1e-9 <= along <= env.room_size - env.door_margin + 1e-9
+            offsets.add(round(float(along), 4))
+    walls = {tuple(sorted(map(tuple, (np.round(c, 4) for _, _, c, _ in (env.reset(seed=s), env.doors)[1])))) for s in range(50)}
+    assert len(offsets) > 100 and len(walls) == 50
+    print(f'  doorways: {len(offsets)} positions in 50 layouts, all within the margins; no two layouts share their walls')
+
+
 def env_colour(a):
     from stable_marl.envs.transport.env import AGENT_COLOURS
     return AGENT_COLOURS[a]
@@ -90,5 +115,7 @@ if __name__ == '__main__':
     test_layouts()
     test_friction()
     test_views()
+    test_global_view()
+    test_door_positions()
     test_expert()
     print('All transport tests passed.')
