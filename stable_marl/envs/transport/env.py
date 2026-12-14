@@ -47,7 +47,7 @@ class TransportEnv(MultiAgentEnv):
         spawn: str = 'apart', # 'apart': agents in different rooms (as far as there are rooms), 'anywhere', or 'same_room'
         image_size: int = 128, # Side of each agent's image, in pixels
         view: float = 1.4, # Side of the square each agent's image shows, centred on the agent (world units)
-        see: str = 'room', # 'room': an agent sees only the room(s) it is in, the rest is grey; 'all': no walls block the view
+        see: str = 'sight', # 'sight': walls block the view (line of sight; through a doorway, part of the next room); 'room': only the room(s) the agent is in; 'all': nothing hidden
         global_view: bool = False, # Also give each agent 'global': the whole map, nothing hidden (e.g. for a centralized model)
         global_size: int | None = None, # Side of the 'global' image, in pixels (default: `image_size`)
         dt: float = 0.1, # Time per step (one action)
@@ -55,7 +55,7 @@ class TransportEnv(MultiAgentEnv):
         max_steps: int = 300, # Step limit (truncation)
     ):
         assert all(1 <= k <= agents for k in boxes), f"every box needs between 1 and {agents} agents: {boxes}"
-        assert spawn in ('apart', 'anywhere', 'same_room') and see in ('room', 'all')
+        assert spawn in ('apart', 'anywhere', 'same_room') and see in ('sight', 'room', 'all')
         assert door_width / 2 + wall <= door_margin <= room_size / 2, f"door_margin must be in [{door_width / 2 + wall}, {room_size / 2}]"
         self.num_agents, self.box_needs = agents, tuple(int(k) for k in boxes)
         self.rooms, self.room_size, self.extra_doors, self.wall = tuple(int(r) for r in rooms), room_size, extra_doors, wall
@@ -292,10 +292,10 @@ class TransportEnv(MultiAgentEnv):
         "A drawing surface: pixel (0, 0) at world `origin` (top left), `ppu` pixels per unit; floor, walls and zone drawn."
         xs = origin[0] + (np.arange(W) + 0.5) / ppu
         ys = origin[1] - (np.arange(H) + 0.5) / ppu
-        X, Y = np.meshgrid(xs, ys)
+        X, Y = np.meshgrid(xs.astype(np.float32), ys.astype(np.float32))
         inside = (X >= 0) & (X < self.width) & (Y >= 0) & (Y < self.height)
         room = (np.floor(Y / self.room_size) * self.rooms[1] + np.floor(X / self.room_size)).astype(int)
-        img = np.empty((H, W, 3), np.uint8); img[:] = HIDDEN; img[inside] = FLOOR
+        img = np.empty((H, W, 3), np.uint8); img[:] = WALL; img[inside] = FLOOR   # outside the world: solid, like a wall
         img[(np.abs(X - self.zone[0]) <= self.zone_size / 2) & (np.abs(Y - self.zone[1]) <= self.zone_size / 2)] = ZONE
         h = self.wall / 2
         for (x0, y0), (x1, y1) in self._walls():
@@ -347,9 +347,34 @@ class TransportEnv(MultiAgentEnv):
         return self._draw(self._global)
 
     def visible_rooms(self, a: int) -> set:
-        "The rooms agent `a` sees: the one it is in, and the next one when it stands in a doorway."
+        "The rooms agent `a` is in: the one under it, and the next one when it stands in a doorway (`see='room'`)."
         p, e = np.array(self.agent_bodies[a].position), self.agent_radius + self.wall
         return {self.room_at(p + d) for d in ((0, 0), (e, 0), (-e, 0), (0, e), (0, -e))} - {-1}
+
+    def _in_sight(self, o, X, Y) -> np.ndarray:
+        "Which points (X, Y) the eye at `o` sees: inside the map and not behind a wall (each wall casts the shadow of its far face)."
+        seen = (X >= 0) & (X < self.width) & (Y >= 0) & (Y < self.height)
+        h, x0, x1, y0, y1 = self.wall / 2, X.min(), X.max(), Y.min(), Y.max()
+        px, py = X - o[0], Y - o[1]
+        for A, B in self._walls():
+            A, B = np.array(A, float), np.array(B, float)
+            if max(A[0], B[0]) + h < x0 or min(A[0], B[0]) - h > x1 or max(A[1], B[1]) + h < y0 or min(A[1], B[1]) - h > y1:
+                continue                                                      # outside the image: casts no shadow in it
+            u = (B - A) / np.linalg.norm(B - A); n = np.array([-u[1], u[0]])
+            side = np.dot(o - A, n)
+            n = -n if side > 0 else n                                         # away from the eye
+            A, B = A - u * h + n * h, B + u * h + n * h                       # the far face, as long as the wall really is
+            a, b = A - o, B - o
+            ab = a[0] * b[1] - a[1] * b[0]
+            if abs(ab) < 1e-12: continue                                      # seen edge on
+            s = np.sign(ab)
+            a, b = (a * s).astype(np.float32), b.astype(np.float32)         # orient the wedge: both tests become >= 0
+            d = (B - A).astype(np.float32)
+            far = -np.sign(d[0] * (o[1] - A[1]) - d[1] * (o[0] - A[0]))      # the side of the face away from the eye
+            shadow = (a[0] * py - a[1] * px >= 0) & (s * (px * b[1] - py * b[0]) >= 0)
+            shadow &= far * (d[0] * (Y - np.float32(A[1])) - d[1] * (X - np.float32(A[0]))) > 0
+            seen &= ~shadow
+        return seen
 
     def _observations(self):
         full, S = self.render_map(), self.image_size
@@ -359,8 +384,12 @@ class TransportEnv(MultiAgentEnv):
             col, row = self._pixel(self._local, body.position)
             r0, c0 = row - S // 2, col - S // 2
             img = full[r0:r0 + S, c0:c0 + S].copy()
-            if self.see == 'room':
-                img[~np.isin(self._local['rooms'][r0:r0 + S, c0:c0 + S], list(self.visible_rooms(a)))] = HIDDEN
+            rooms = self._local['rooms'][r0:r0 + S, c0:c0 + S]                # -1 outside the world (left black)
+            if self.see == 'sight':
+                img[(rooms >= 0) & ~self._in_sight(np.array(body.position), self._local['X'][r0:r0 + S, c0:c0 + S],
+                                                    self._local['Y'][r0:r0 + S, c0:c0 + S])] = HIDDEN
+            elif self.see == 'room':
+                img[(rooms >= 0) & ~np.isin(rooms, list(self.visible_rooms(a)))] = HIDDEN
             out[a] = {'pixels': img, 'position': np.array(body.position, np.float32),
                       'velocity': np.array(body.velocity, np.float32)}
             if world is not None: out[a]['global'] = world

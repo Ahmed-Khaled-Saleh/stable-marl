@@ -58,12 +58,28 @@ def test_views():
     S = env.image_size
     for a in range(2):
         assert tuple(obs[a]['pixels'][S // 2, S // 2]) == env_colour(a)          # the agent is at the centre
-    other = 1 - np.arange(2)                                                       # 'apart': the other agent is hidden
-    assert not any((obs[a]['pixels'] == env_colour(other[a])).all(-1).any() for a in range(2))
-    seen = TransportEnv(see='all'); o, _ = seen.reset(seed=0)
-    assert (o[0]['pixels'] != obs[0]['pixels']).any()
-    print('  views: each agent at its image centre; the other, in another room, hidden')
-
+    # line of sight: at a room's centre, off the doorway's line, nothing of the next room; in front of it, a cone of it
+    env.reset(seed=5)
+    a, b, c, n = env.doors[0]
+    t = np.array([-n[1], n[0]])
+    def seen_beyond(pos):
+        env.agent_bodies[0].position = tuple(pos)
+        o = env._observations()[0]['pixels']
+        col, row = env._pixel(env._local, pos)
+        rooms = env._local['rooms'][row - S // 2:row - S // 2 + S, col - S // 2:col - S // 2 + S]
+        return int(((rooms == b) & (o != np.array(env_colour(1))).any(-1) & (o == np.array((235, 235, 235))).all(-1)).sum())
+    near, far = seen_beyond(c - n * 0.12), seen_beyond(c - n * 0.4 + t * 0.3)
+    assert near > 200 and seen_beyond(c - n * 0.12) > seen_beyond(c - n * 0.35) and far < near, (near, far)
+    from stable_marl.envs.transport.env import WALL, HIDDEN
+    env.agent_bodies[0].position = (env.agent_radius + 0.1, env.agent_radius + 0.1)   # in a corner of the world
+    o = env._observations()[0]['pixels']
+    assert (o[:S // 4, :S // 4] == WALL).all(-1).all() and not (o[:S // 4, :S // 4] == HIDDEN).all(-1).any()   # outside: black
+    room = TransportEnv(see='room'); o, _ = room.reset(seed=0)                 # 'room': the other agent, in another room, hidden
+    assert not any((o[a]['pixels'] == env_colour(1 - a)).all(-1).any() for a in range(2))
+    seen = TransportEnv(see='all'); o2, _ = seen.reset(seed=0)
+    assert (o2[0]['pixels'] != o[0]['pixels']).any()
+    print(f'  views: each agent at its image centre; through a doorway it sees {near} px of the next room close up, '
+          f'fewer further back; walls hide the rest')
 
 def test_global_view():
     env = TransportEnv(global_view=True, global_size=96)
