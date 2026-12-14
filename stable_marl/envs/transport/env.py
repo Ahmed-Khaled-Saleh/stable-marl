@@ -18,13 +18,16 @@ from ..base import MultiAgentEnv
 from ...types import AgentID
 
 # %% auto #0
-__all__ = ['AGENT_COLOURS', 'BOX_COLOURS', 'FLOOR', 'WALL', 'HIDDEN', 'ZONE', 'GATE', 'SWITCH', 'SWITCH_ON', 'TransportEnv']
+__all__ = ['AGENT_COLOURS', 'BOX_COLOURS', 'FLOOR', 'WALL', 'HIDDEN', 'ZONE', 'GATE', 'SWITCH', 'SWITCH_EDGE', 'SWITCH_ON',
+           'SWITCH_RIM', 'TransportEnv']
 
 # %% ../../../nbs/envs/transport/00_env.ipynb #9a72ef21
-AGENT_COLOURS = [(220, 50, 50), (40, 100, 220), (150, 60, 190), (20, 160, 150), (230, 180, 20), (230, 100, 170)]
+AGENT_COLOURS = [(220, 50, 50), (40, 100, 220), (150, 60, 190), (40, 140, 60), (230, 180, 20), (230, 100, 170)]
 BOX_COLOURS = {1: (205, 170, 110), 2: (230, 130, 40), 3: (190, 60, 50)}   # by the number of agents a box needs
 FLOOR, WALL, HIDDEN, ZONE = (235, 235, 235), (30, 30, 30), (110, 110, 110), (165, 225, 165)
-GATE, SWITCH, SWITCH_ON = (150, 35, 35), (205, 190, 110), (250, 220, 30)   # a shut gate; the switch plate, idle and pressed
+GATE = (0, 115, 115)                                    # a shut gate: dark teal, unlike any agent or box
+SWITCH, SWITCH_EDGE, SWITCH_ON = (175, 230, 230), GATE, (0, 205, 205)   # the switch plate: light cyan with the gate's colour
+SWITCH_RIM = 0.025                                      # as its edge (world units); bright cyan when pressed
 
 
 def _distance_to_path(p, path) -> float:
@@ -59,7 +62,8 @@ class TransportEnv(MultiAgentEnv):
         view: float = 1.4, # Side of the square each agent's image shows, centred on the agent (world units)
         see: str = 'sight', # 'sight': walls block the view (line of sight; through a doorway, part of the next room); 'room': only the room(s) the agent is in; 'all': nothing hidden
         global_view: bool = False, # Also give each agent 'global': the whole map, nothing hidden (e.g. for a centralized model)
-        global_size: int | None = None, # Side of the 'global' image, in pixels (default: `image_size`)
+        global_size: int = 224, # Side of the 'global' image, in pixels
+        smooth: int = 3, # Anti-aliasing: draw at `smooth` times the resolution and average down, as PushT does (1: hard pixel edges)
         dt: float = 0.1, # Time per step (one action)
         substeps: int = 10, # Physics steps per step
         max_steps: int = 300, # Step limit (truncation)
@@ -75,7 +79,8 @@ class TransportEnv(MultiAgentEnv):
         self.door_width, self.door_margin = door_width, door_margin
         self.box_size, self.agent_radius, self.speed, self.push_force, self.box_mass = box_size, agent_radius, speed, push_force, box_mass
         self.zone_size, self.spawn, self.image_size, self.view, self.see = zone_size, spawn, image_size, view, see
-        self.global_view, self.global_size = global_view, global_size or image_size
+        assert smooth >= 1
+        self.global_view, self.global_size, self.smooth = global_view, global_size, int(smooth)
         self.dt, self.substeps, self.max_steps = dt, substeps, max_steps
         self.gate, self.switch_size = gate, switch_size
         self.width, self.height = self.rooms[1] * room_size, self.rooms[0] * room_size
@@ -395,73 +400,127 @@ class TransportEnv(MultiAgentEnv):
     # --- images ----------------------------------------------------------------------------------------------
     def _canvas(self, ppu, origin, W, H) -> dict:
         "A drawing surface: pixel (0, 0) at world `origin` (top left), `ppu` pixels per unit; floor, walls and zone drawn."
-        xs = origin[0] + (np.arange(W) + 0.5) / ppu
-        ys = origin[1] - (np.arange(H) + 0.5) / ppu
-        X, Y = np.meshgrid(xs.astype(np.float32), ys.astype(np.float32))
-        inside = (X >= 0) & (X < self.width) & (Y >= 0) & (Y < self.height)
-        room = (np.floor(Y / self.room_size) * self.rooms[1] + np.floor(X / self.room_size)).astype(int)
-        img = np.empty((H, W, 3), np.uint8); img[:] = WALL; img[inside] = FLOOR   # outside the world: solid, like a wall
-        img[(np.abs(X - self.zone[0]) <= self.zone_size / 2) & (np.abs(Y - self.zone[1]) <= self.zone_size / 2)] = ZONE
+        xs = (origin[0] + (np.arange(W) + 0.5) / ppu).astype(np.float32)    # the pixels' centres
+        ys = (origin[1] - (np.arange(H) + 0.5) / ppu).astype(np.float32)
+        img = np.empty((H, W, 3), np.uint8); img[:] = WALL                    # outside the world: solid, like a wall
+        def rect(x0, x1, y0, y1, colour):                                     # the pixels whose centres are in [x0, x1] x [y0, y1]
+            c0, c1 = max(int(math.ceil((x0 - origin[0]) * ppu - 0.5)), 0), int(math.floor((x1 - origin[0]) * ppu - 0.5)) + 1
+            r0, r1 = max(int(math.ceil((origin[1] - y1) * ppu - 0.5)), 0), int(math.floor((origin[1] - y0) * ppu - 0.5)) + 1
+            img[r0:max(r1, r0), c0:max(c1, c0)] = colour
+        rect(0, self.width - 1e-9, 0, self.height - 1e-9, FLOOR)
+        z = self.zone_size / 2; rect(self.zone[0] - z, self.zone[0] + z, self.zone[1] - z, self.zone[1] + z, ZONE)
         if self.gate:
-            img[(np.abs(X - self.switch[0]) <= self.switch_size / 2) & (np.abs(Y - self.switch[1]) <= self.switch_size / 2)] = SWITCH
+            (sx, sy), h = self.switch, self.switch_size / 2
+            rect(sx - h, sx + h, sy - h, sy + h, SWITCH_EDGE)
+            h -= SWITCH_RIM; rect(sx - h, sx + h, sy - h, sy + h, SWITCH)
         h = self.wall / 2
         for (x0, y0), (x1, y1) in self._walls():
-            img[(X >= min(x0, x1) - h) & (X <= max(x0, x1) + h) & (Y >= min(y0, y1) - h) & (Y <= max(y0, y1) + h)] = WALL
-        return {'ppu': ppu, 'origin': np.asarray(origin, float), 'X': X, 'Y': Y, 'background': img,
-                'rooms': np.where(inside, room, -1)}
+            rect(min(x0, x1) - h, max(x0, x1) + h, min(y0, y1) - h, max(y0, y1) + h, WALL)
+        col = np.floor(xs / self.room_size); row = np.floor(ys / self.room_size)
+        room = (row[:, None] * self.rooms[1] + col[None, :]).astype(np.int16)
+        inside = ((xs >= 0) & (xs < self.width))[None, :] & ((ys >= 0) & (ys < self.height))[:, None]
+        return {'ppu': ppu, 'origin': np.asarray(origin, float), 'xs': xs, 'ys': ys, 'background': img,
+                'rooms': np.where(inside, room, np.int16(-1))}
 
     def _static_map(self):
         "The canvases, drawn once per layout: the map with `view / 2` of margin all round (for the agents' views); the global view."
-        m = self.view / 2 + 0.1
+        m, k = self.view / 2 + 0.1, self.smooth                              # drawn at k times the resolution
         W, H = int(math.ceil((self.width + 2 * m) * self.ppu)), int(math.ceil((self.height + 2 * m) * self.ppu))
-        self._local = self._canvas(self.ppu, (-m, self.height + m), W, H)
+        self._local = self._canvas(self.ppu * k, (-m, self.height + m), W * k, H * k)
         G, side = self.global_size, max(self.width, self.height) + 2 * self.wall
         ppu = G / side                                                        # the whole map, centred in a square
-        self._global = self._canvas(ppu, ((self.width - side) / 2, (self.height + side) / 2), G, G)
+        self._global = self._canvas(ppu * k, ((self.width - side) / 2, (self.height + side) / 2), G * k, G * k)
+
+    def _down(self, img) -> np.ndarray:
+        "Average each `smooth` x `smooth` block into one pixel (anti-aliasing)."
+        k = self.smooth
+        if k == 1: return img
+        H, W = img.shape[0] // k, img.shape[1] // k
+        acc = np.zeros((H, W, img.shape[2]), np.uint16)
+        for i in range(k):
+            for j in range(k): acc += img[i:H * k:k, j:W * k:k]
+        return ((acc + k * k // 2) // (k * k)).astype(np.uint8)
+
+    def _sight_mask(self, o, r0, c0) -> np.ndarray:
+        "What the eye at `o` sees in the `smooth`-times image whose top left is (r0, c0) of the local canvas: computed per pixel, then per subpixel only along a shadow's edge."
+        k, S, cv = self.smooth, self.image_size, self._local
+        ox, oy, ppu = cv['origin'][0], cv['origin'][1], cv['ppu']
+        xs = (ox + (c0 + np.arange(S * k) + 0.5) / ppu).astype(np.float32)
+        ys = (oy - (r0 + np.arange(S * k) + 0.5) / ppu).astype(np.float32)
+        if k == 1: return self._in_sight(o, xs[None, :], ys[:, None])
+        m = self._in_sight(o, xs.reshape(S, k).mean(1)[None, :], ys.reshape(S, k).mean(1)[:, None])   # at the pixels' centres
+        edge = np.zeros_like(m)                                               # pixels next to one that differs (8 neighbours)
+        for (a, b) in (((slice(1, None), slice(None)), (slice(None, -1), slice(None))),
+                       ((slice(None), slice(1, None)), (slice(None), slice(None, -1))),
+                       ((slice(1, None), slice(1, None)), (slice(None, -1), slice(None, -1))),
+                       ((slice(1, None), slice(None, -1)), (slice(None, -1), slice(1, None)))):
+            diff = m[a] != m[b]; edge[a] |= diff; edge[b] |= diff
+        grown = edge.copy()                                                   # and one pixel more: thin slivers of shadow
+        grown[1:] |= edge[:-1]; grown[:-1] |= edge[1:]; grown[:, 1:] |= edge[:, :-1]; grown[:, :-1] |= edge[:, 1:]
+        edge = grown; edge[[0, -1], :] = True; edge[:, [0, -1]] = True     # and the border (a shadow may start past the last centre)
+        hi = np.repeat(np.repeat(m, k, 0), k, 1)
+        iy, ix = np.nonzero(edge)
+        if len(iy):
+            sub = np.arange(k)
+            X = xs[(ix[:, None] * k + sub)[:, None, :]]; Y = ys[(iy[:, None] * k + sub)[:, :, None]]
+            hi.reshape(S, k, S, k)[iy, :, ix, :] = self._in_sight(o, X, Y)
+        return hi
 
     @staticmethod
     def _pixel(canvas, p):
         o, ppu = canvas['origin'], canvas['ppu']
         return int((p[0] - o[0]) * ppu), int((o[1] - p[1]) * ppu)            # (col, row)
 
-    def _draw(self, canvas) -> np.ndarray:
-        "The canvas with the gate (when shut), the lit switch (when pressed), the boxes and the agents on it."
-        img, X, Y, ppu = canvas['background'].copy(), canvas['X'], canvas['Y'], canvas['ppu']
+    def _draw(self, canvas, window=None) -> np.ndarray:
+        "The canvas, or its `window` (top row, left column, height, width), with the gate (when shut), the lit switch (when pressed), the boxes and the agents on it."
+        xs, ys, ppu = canvas['xs'], canvas['ys'], canvas['ppu']
+        wr, wc, wh, ww = window or (0, 0, *canvas['background'].shape[:2])
+        img = canvas['background'][wr:wr + wh, wc:wc + ww].copy()
+        def win(r0, r1, c0, c1):                                              # the part inside the window: its centres, its pixels
+            r0, r1, c0, c1 = max(r0, wr), min(r1, wr + wh), max(c0, wc), min(c1, wc + ww)
+            if r0 >= r1 or c0 >= c1: return None, None, None
+            return xs[c0:c1][None, :], ys[r0:r1][:, None], img[r0 - wr:r1 - wr, c0 - wc:c1 - wc]
         if self.gate:
             (x0, y0), (x1, y1) = self._gate_segment(); h = self.wall / 2
             for (cx, cy), half, colour, show in (((x0 + x1) / 2, (y0 + y1) / 2), None, GATE, not self.gate_open), \
-                                                (tuple(self.switch), self.switch_size / 2, SWITCH_ON, self.on_switch()):
+                                                (tuple(self.switch), self.switch_size / 2 - SWITCH_RIM, SWITCH_ON, self.on_switch()):
                 if not show: continue
                 hx, hy = ((abs(x1 - x0) / 2 + h, abs(y1 - y0) / 2 + h) if half is None else (half, half))
                 R = int(math.ceil(max(hx, hy) * ppu)) + 1
                 col, row = self._pixel(canvas, (cx, cy))
                 r0, r1, c0, c1 = max(row - R, 0), row + R + 1, max(col - R, 0), col + R + 1
-                img[r0:r1, c0:c1][(np.abs(X[r0:r1, c0:c1] - cx) <= hx) & (np.abs(Y[r0:r1, c0:c1] - cy) <= hy)] = colour
+                X, Y, out = win(r0, r1, c0, c1)
+                if out is None: continue
+                out[(np.abs(X - cx) <= hx) & (np.abs(Y - cy) <= hy)] = colour
         for i, (body, *_) in enumerate(self.box_bodies):
             if self.delivered[i]: continue
             c, a, h = np.array(body.position), body.angle, self.box_size / 2
             R = int(math.ceil(h * 1.5 * ppu)) + 1
             col, row = self._pixel(canvas, c)
             r0, r1, c0, c1 = max(row - R, 0), row + R + 1, max(col - R, 0), col + R + 1
-            dx, dy = X[r0:r1, c0:c1] - c[0], Y[r0:r1, c0:c1] - c[1]
+            X, Y, out = win(r0, r1, c0, c1)
+            if out is None: continue
+            dx, dy = X - c[0], Y - c[1]
             u = dx * math.cos(a) + dy * math.sin(a); v = -dx * math.sin(a) + dy * math.cos(a)
-            img[r0:r1, c0:c1][(np.abs(u) <= h) & (np.abs(v) <= h)] = BOX_COLOURS.get(self.box_needs[i], (120, 30, 30))
+            out[(np.abs(u) <= h) & (np.abs(v) <= h)] = BOX_COLOURS.get(self.box_needs[i], (120, 30, 30))
         for i, body in enumerate(self.agent_bodies):
             c, r = np.array(body.position), self.agent_radius
             R = int(math.ceil(r * ppu)) + 1
             col, row = self._pixel(canvas, c)
             r0, r1, c0, c1 = max(row - R, 0), row + R + 1, max(col - R, 0), col + R + 1
-            d2 = (X[r0:r1, c0:c1] - c[0]) ** 2 + (Y[r0:r1, c0:c1] - c[1]) ** 2
-            img[r0:r1, c0:c1][d2 <= max(r, 0.6 / ppu) ** 2] = AGENT_COLOURS[i % len(AGENT_COLOURS)]   # at least a pixel
+            X, Y, out = win(r0, r1, c0, c1)
+            if out is None: continue
+            d2 = (X - c[0]) ** 2 + (Y - c[1]) ** 2
+            out[d2 <= max(r, 0.6 / ppu) ** 2] = AGENT_COLOURS[i % len(AGENT_COLOURS)]   # at least a pixel
         return img
 
     def render_map(self) -> np.ndarray:
         "The whole map at the agents' scale, with margin, nothing hidden (H, W, 3)."
-        return self._draw(self._local)
+        return self._down(self._draw(self._local))
 
     def global_image(self) -> np.ndarray:
         "The whole map in a `global_size` square, nothing hidden: what a centralized model would see."
-        return self._draw(self._global)
+        return self._down(self._draw(self._global))
 
     def visible_rooms(self, a: int) -> set:
         "The rooms agent `a` is in: the one under it, and the next one when it stands in a doorway (`see='room'`)."
@@ -494,20 +553,19 @@ class TransportEnv(MultiAgentEnv):
         return seen
 
     def _observations(self):
-        full, S = self.render_map(), self.image_size
+        S = self.image_size * self.smooth                                     # at k times the resolution
         world = self.global_image() if self.global_view else None
         out = {}
         for a, body in enumerate(self.agent_bodies):
             col, row = self._pixel(self._local, body.position)
             r0, c0 = row - S // 2, col - S // 2
-            img = full[r0:r0 + S, c0:c0 + S].copy()
+            img = self._draw(self._local, (r0, c0, S, S))
             rooms = self._local['rooms'][r0:r0 + S, c0:c0 + S]                # -1 outside the world (left black)
             if self.see == 'sight':
-                img[(rooms >= 0) & ~self._in_sight(np.array(body.position), self._local['X'][r0:r0 + S, c0:c0 + S],
-                                                    self._local['Y'][r0:r0 + S, c0:c0 + S])] = HIDDEN
+                img[(rooms >= 0) & ~self._sight_mask(np.array(body.position), r0, c0)] = HIDDEN
             elif self.see == 'room':
                 img[(rooms >= 0) & ~np.isin(rooms, list(self.visible_rooms(a)))] = HIDDEN
-            out[a] = {'pixels': img, 'position': np.array(body.position, np.float32),
+            out[a] = {'pixels': self._down(img), 'position': np.array(body.position, np.float32),
                       'velocity': np.array(body.velocity, np.float32)}
             if world is not None: out[a]['global'] = world
         return out

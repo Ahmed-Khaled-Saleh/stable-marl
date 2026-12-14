@@ -24,5 +24,6 @@ def _make_transport(**kwargs):
 register('Transport-2x2-v0', _make_transport, {'rooms': (2, 2), 'max_steps': 300}, family='transport')
 register('Transport-3x3-v0', _make_transport, {'rooms': (3, 3), 'max_steps': 500}, family='transport')
 register('TransportGate-2x2-v0', _make_transport, {'rooms': (2, 2), 'boxes': (1,), 'gate': True, 'max_steps': 300}, family='transport')
+register('TransportGate-3x3-v0', _make_transport, {'rooms': (3, 3), 'boxes': (1,), 'gate': True, 'max_steps': 500}, family='transport')
 
 _all_ = ['TransportEnv', 'TransportExpert']

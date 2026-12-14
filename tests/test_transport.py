@@ -9,7 +9,7 @@ from stable_marl.envs.transport import TransportEnv, TransportExpert
 
 
 def test_registered():
-    assert {'Transport-2x2-v0', 'Transport-3x3-v0', 'TransportGate-2x2-v0'} <= set(list_envs())
+    assert {'Transport-2x2-v0', 'Transport-3x3-v0', 'TransportGate-2x2-v0', 'TransportGate-3x3-v0'} <= set(list_envs())
     env = make('Transport-2x2-v0')
     obs, info = env.reset(seed=0)
     assert env.num_agents == 2 and len(env.box_needs) == 1
@@ -65,8 +65,9 @@ def test_views():
     def seen_beyond(pos):
         env.agent_bodies[0].position = tuple(pos)
         o = env._observations()[0]['pixels']
-        col, row = env._pixel(env._local, pos)
-        rooms = env._local['rooms'][row - S // 2:row - S // 2 + S, col - S // 2:col - S // 2 + S]
+        col, row = env._pixel(env._local, pos); k = env.smooth                 # the local canvas is drawn at k times
+        r0, c0 = row - S * k // 2, col - S * k // 2
+        rooms = env._local['rooms'][r0 + k // 2:r0 + S * k:k, c0 + k // 2:c0 + S * k:k]   # each pixel's room
         return int(((rooms == b) & (o != np.array(env_colour(1))).any(-1) & (o == np.array((235, 235, 235))).all(-1)).sum())
     near, far = seen_beyond(c - n * 0.12), seen_beyond(c - n * 0.4 + t * 0.3)
     assert near > 200 and seen_beyond(c - n * 0.12) > seen_beyond(c - n * 0.35) and far < near, (near, far)
@@ -89,8 +90,24 @@ def test_global_view():
     assert all((obs[0]['global'] == env_colour(a)).all(-1).any() for a in range(2))   # both agents, though in different rooms
     assert 'global' not in TransportEnv().reset(seed=2)[0][0]                 # off by default
     big = TransportEnv(rooms=(3, 3), global_view=True); o, _ = big.reset(seed=0)
-    assert o[0]['global'].shape == (128, 128, 3) and all((o[0]['global'] == env_colour(a)).all(-1).any() for a in range(2))
+    assert o[0]['global'].shape == (224, 224, 3) and all((o[0]['global'] == env_colour(a)).all(-1).any() for a in range(2))
     print('  global view: the whole map, the same for every agent, every agent in it (2x2 and 3x3)')
+
+
+def test_smooth():
+    from stable_marl.envs.transport.env import FLOOR, WALL
+    hard, soft = TransportEnv(smooth=1, global_view=True), TransportEnv(global_view=True)
+    assert soft.smooth == 3 and soft.global_size == 224
+    o1, _ = hard.reset(seed=0); o3, _ = soft.reset(seed=0)
+    for k in ('pixels', 'global'):
+        assert o1[0][k].shape == o3[0][k].shape
+        n1, n3 = (len(np.unique(o[0][k].reshape(-1, 3), axis=0)) for o in (o1, o3))
+        assert n3 > 2 * n1, (k, n1, n3)                                           # blended edges: many more colours
+    S = soft.image_size
+    assert tuple(o3[0]['pixels'][S // 2, S // 2]) == env_colour(0)                 # the agent's centre keeps its colour
+    same = (o1[0]['pixels'] == o3[0]['pixels']).all(-1).mean()
+    assert same > 0.9, same                                                        # only edges change
+    print(f'  smooth: same images as smooth=1 but for edges ({same:.0%} of pixels identical); edges blended')
 
 
 def test_door_positions():
@@ -181,6 +198,7 @@ if __name__ == '__main__':
     test_friction()
     test_views()
     test_global_view()
+    test_smooth()
     test_door_positions()
     test_expert()
     test_gate()
