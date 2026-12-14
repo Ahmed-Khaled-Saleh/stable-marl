@@ -9,7 +9,7 @@ from stable_marl.envs.transport import TransportEnv, TransportExpert
 
 
 def test_registered():
-    assert {'Transport-2x2-v0', 'Transport-3x3-v0'} <= set(list_envs())
+    assert {'Transport-2x2-v0', 'Transport-3x3-v0', 'TransportGate-2x2-v0'} <= set(list_envs())
     env = make('Transport-2x2-v0')
     obs, info = env.reset(seed=0)
     assert env.num_agents == 2 and len(env.box_needs) == 1
@@ -106,6 +106,55 @@ def test_door_positions():
     print(f'  doorways: {len(offsets)} positions in 50 layouts, all within the margins; no two layouts share their walls')
 
 
+def test_gate():
+    from stable_marl.envs.transport.env import GATE, HIDDEN
+    env = TransportEnv(boxes=(1,), gate=True)
+    for seed in range(40):
+        env.reset(seed=seed)
+        a, b, c, n = env.doors[env.gate_door]
+        near_room = a if a in env.near_rooms else b
+        assert env.zone_room not in env.near_rooms and env.room_at(env.box_start[0]) in env.near_rooms
+        assert env.room_at(env.switch) in env.near_rooms and env.room_at(env.switch) != near_room
+        assert all(env.room_at(p) in env.near_rooms for p in env.agent_pos)
+        assert all(np.linalg.norm(env.switch - c2) > 0.4 for _, _, c2, _ in env.doors)
+        path = env._box_path()                                                                   # the switch room is off the box's way
+        on_way = {env.room_at(path[0])} | {r for q in path[1:-1] for r in env.doors[env._door_at(q)][:2]}
+        assert env.room_at(env.switch) not in on_way
+    assert env.state().shape == env.state_space.shape
+    env.reset(seed=0); a, b, c, n = env.doors[env.gate_door]
+    env.agent_bodies[0].position = tuple(c + env.gate_side * n * 0.2)
+    out = env.room_centre(env.room_at(env.switch))
+    env.agent_bodies[1].position = tuple(out + 0.3 * (out - env.switch) / (np.linalg.norm(out - env.switch) + 1e-9))
+    walk = {0: -env.gate_side * n, 1: np.zeros(2)}
+    for _ in range(15): env.step(walk)
+    assert not env.gate_open and env.gate_side * np.dot(env.agent_pos[0] - c, n) > 0          # shut: it stops the agent
+    o = env._observations()[0]['pixels']
+    assert (o == GATE).all(-1).any()                                                             # and the agent sees it
+    env.agent_bodies[1].position = tuple(env.switch)
+    for _ in range(4): env.step({0: np.zeros(2), 1: np.zeros(2)})
+    assert env.gate_open
+    env.agent_bodies[0].position = tuple(c)                                                      # someone in the doorway
+    env.agent_bodies[1].position = tuple(out)
+    env.step({0: np.zeros(2), 1: np.zeros(2)})
+    assert env.gate_open                                                                         # it waits for the doorway to clear
+    env.agent_bodies[0].position = tuple(c - env.gate_side * n * 0.3)
+    env.step({0: np.zeros(2), 1: np.zeros(2)})
+    assert not env.gate_open
+    done, waited, late = [], 0, 0
+    for seed in range(20):
+        policy = TransportExpert(seed=seed); env.reset(seed=seed)
+        roles = {r['role'] for r in policy.intent(env).values()}
+        assert 'push' in roles and roles <= {'push', 'wait', 'switch'}; late += 'wait' in roles   # mostly, the holder sets off later
+        for t in range(env.max_steps):
+            waited += (not env.gate_open) and policy._episode(env).get('at_gate', False)
+            _, _, term, trunc, _ = env.step(dict(enumerate(policy.act(env))))
+            if term[0] or trunc[0]: break
+        done.append(term[0])
+    assert sum(done) >= 18, done
+    print(f'  gate: blocks and is seen; opens on the switch; waits for a clear doorway; expert delivers in {sum(done)} of 20, boxes waited at the shut gate {waited} steps')
+    assert waited > 0 and late >= 10, (waited, late)
+
+
 def env_colour(a):
     from stable_marl.envs.transport.env import AGENT_COLOURS
     return AGENT_COLOURS[a]
@@ -134,4 +183,5 @@ if __name__ == '__main__':
     test_global_view()
     test_door_positions()
     test_expert()
+    test_gate()
     print('All transport tests passed.')

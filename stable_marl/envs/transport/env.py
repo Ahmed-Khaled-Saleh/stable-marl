@@ -18,12 +18,22 @@ from ..base import MultiAgentEnv
 from ...types import AgentID
 
 # %% auto #0
-__all__ = ['AGENT_COLOURS', 'BOX_COLOURS', 'FLOOR', 'WALL', 'HIDDEN', 'ZONE', 'TransportEnv']
+__all__ = ['AGENT_COLOURS', 'BOX_COLOURS', 'FLOOR', 'WALL', 'HIDDEN', 'ZONE', 'GATE', 'SWITCH', 'SWITCH_ON', 'TransportEnv']
 
 # %% ../../../nbs/envs/transport/00_env.ipynb #9a72ef21
 AGENT_COLOURS = [(220, 50, 50), (40, 100, 220), (150, 60, 190), (20, 160, 150), (230, 180, 20), (230, 100, 170)]
 BOX_COLOURS = {1: (205, 170, 110), 2: (230, 130, 40), 3: (190, 60, 50)}   # by the number of agents a box needs
 FLOOR, WALL, HIDDEN, ZONE = (235, 235, 235), (30, 30, 30), (110, 110, 110), (165, 225, 165)
+GATE, SWITCH, SWITCH_ON = (150, 35, 35), (205, 190, 110), (250, 220, 30)   # a shut gate; the switch plate, idle and pressed
+
+
+def _distance_to_path(p, path) -> float:
+    "Distance from point `p` to the polyline `path`."
+    p, best = np.asarray(p, float), np.inf
+    for A, B in zip(path[:-1], path[1:]):
+        AB = B - A; t = np.clip(np.dot(p - A, AB) / max(np.dot(AB, AB), 1e-12), 0, 1)
+        best = min(best, float(np.linalg.norm(p - (A + t * AB))))
+    return best
 
 # %% ../../../nbs/envs/transport/00_env.ipynb #49c7e6b7
 class TransportEnv(MultiAgentEnv):
@@ -53,9 +63,12 @@ class TransportEnv(MultiAgentEnv):
         dt: float = 0.1, # Time per step (one action)
         substeps: int = 10, # Physics steps per step
         max_steps: int = 300, # Step limit (truncation)
+        gate: bool = False, # Shut one doorway on the box's way with a gate, open only while an agent stands on its switch, in another room
+        switch_size: float = 0.22, # Side of the (square) switch plate
     ):
         assert all(1 <= k <= agents for k in boxes), f"every box needs between 1 and {agents} agents: {boxes}"
         assert spawn in ('apart', 'anywhere', 'same_room') and see in ('sight', 'room', 'all')
+        assert not gate or len(boxes) == 1, 'a gate needs exactly one box'
         assert door_width / 2 + wall <= door_margin <= room_size / 2, f"door_margin must be in [{door_width / 2 + wall}, {room_size / 2}]"
         self.num_agents, self.box_needs = agents, tuple(int(k) for k in boxes)
         self.rooms, self.room_size, self.extra_doors, self.wall = tuple(int(r) for r in rooms), room_size, extra_doors, wall
@@ -64,6 +77,7 @@ class TransportEnv(MultiAgentEnv):
         self.zone_size, self.spawn, self.image_size, self.view, self.see = zone_size, spawn, image_size, view, see
         self.global_view, self.global_size = global_view, global_size or image_size
         self.dt, self.substeps, self.max_steps = dt, substeps, max_steps
+        self.gate, self.switch_size = gate, switch_size
         self.width, self.height = self.rooms[1] * room_size, self.rooms[0] * room_size
         self.ppu = image_size / view                                          # pixels per world unit
         S = image_size
@@ -133,6 +147,88 @@ class TransportEnv(MultiAgentEnv):
                 p = self._random_point(rng, room, margin)
                 if all(np.linalg.norm(p - q) > 2 * self.box_size + 4 * self.agent_radius for q in self.box_start): break
             self.box_start.append(p)
+        self.gate_door, self.switch, self.near_rooms = None, None, set(range(self.num_rooms))
+        if self.gate and not self._place_gate(rng):                           # no doorway fits: draw the zone and box again
+            for _ in range(100):
+                self.zone_room = int(rng.integers(self.num_rooms))
+                self.zone = self._random_point(rng, self.zone_room, self.zone_size / 2 + 0.05)
+                room = int(rng.choice([i for i in range(self.num_rooms) if i != self.zone_room]))
+                self.box_start = [self._random_point(rng, room, margin)]
+                if self._place_gate(rng): break
+            else: raise RuntimeError('no layout with a gate found')
+
+    def _rooms_from(self, start, without=None) -> set:
+        "The rooms reachable from `start` through the doorways, not using door `without`."
+        seen, todo = {start}, [start]
+        while todo:
+            i = todo.pop()
+            for d, (a, b, _, _) in enumerate(self.doors):
+                if d == without or i not in (a, b): continue
+                j = b if i == a else a
+                if j not in seen: seen.add(j); todo.append(j)
+        return seen
+
+    def _place_gate(self, rng) -> bool:
+        "Gate a doorway on the box's way, its switch in a room on the box's side that the box's way does not cross."
+        box_room = self.room_at(self.box_start[0])
+        path = self._box_path()
+        on_way = {self.room_at(p) for p in path[:1]} | {r for p in path[1:-1] for r in self.doors[self._door_at(p)][:2]}
+        options = []
+        for d, (a, b, _, _) in enumerate(self.doors):
+            near = self._rooms_from(box_room, without=d)
+            if self.zone_room in near: continue                               # not on the box's way
+            options += [(d, r, near) for r in sorted(near - on_way)]
+        for k in rng.permutation(len(options)):                               # the switch: off the box's way and the doorways
+            d, room, near = options[int(k)]
+            for _try in range(100):
+                p = self._random_point(rng, room, self.switch_size / 2 + 0.05)
+                if _distance_to_path(p, path) > 0.35 and all(np.linalg.norm(p - c) > 0.4 for _, _, c, _ in self.doors): break
+            else: continue
+            break
+        else: return False
+        self.gate_door, self.switch, self.near_rooms = d, p, near
+        a, b, c, n = self.doors[d]
+        self.gate_side = 1.0 if np.dot(self.room_centre(a if a in near else b) - c, n) > 0 else -1.0   # the box's side
+        return True
+
+    def _door_at(self, c) -> int:
+        "The door whose centre is c."
+        return int(np.argmin([np.linalg.norm(np.asarray(c) - c2) for _, _, c2, _ in self.doors]))
+
+    def _box_path(self) -> list:
+        "The box's way to the zone: its start, the doorways' centres in turn, the zone (the shortest way through the doorways)."
+        pts, p = [np.asarray(self.box_start[0], float)], np.asarray(self.box_start[0], float)
+        for _ in range(self.num_rooms):
+            _, door = self.route(p, self.zone, self.zone_room)
+            if door is None: break
+            a, b, c, n = self.doors[door]
+            s = 1.0 if np.dot(p - c, n) > 0 else -1.0
+            p = c - s * n * 0.05; pts.append(np.asarray(c, float))              # just through it
+        return pts + [np.asarray(self.zone, float)]
+
+    def _gate_segment(self):
+        "The gate: a wall across its doorway."
+        _, _, c, n = self.doors[self.gate_door]
+        t = np.array([-n[1], n[0]]) * self.door_width / 2
+        return tuple(c - t), tuple(c + t)
+
+    def on_switch(self) -> bool:
+        "Whether an agent stands on the switch (its centre on the plate)."
+        return self.gate and bool(np.any(np.all(np.abs(self.agent_pos - self.switch) <= self.switch_size / 2, axis=1)))
+
+    def _doorway_clear(self) -> bool:
+        "Nothing in the gated doorway: the gate can close without crushing anyone."
+        A, B = (np.array(q) for q in self._gate_segment())
+        def dist(p):
+            t = np.clip(np.dot(p - A, B - A) / np.dot(B - A, B - A), 0, 1); return np.linalg.norm(p - (A + t * (B - A)))
+        if any(dist(p) < self.agent_radius + self.wall for p in self.agent_pos): return False
+        return all(self.delivered[i] or dist(p) > self.box_size * 0.75 + self.wall for i, p in enumerate(self.box_pos))
+
+    def _update_gate(self):
+        "Open the gate while someone is on the switch; close it when nobody is, once its doorway is clear."
+        if not self.gate: return
+        if self.on_switch() and not self.gate_open: self.space.remove(self.gate_shape); self.gate_open = True
+        elif not self.on_switch() and self.gate_open and self._doorway_clear(): self.space.add(self.gate_shape); self.gate_open = False
 
     def _walls(self):
         "Wall segments ((x0, y0), (x1, y1)) of the layout: the border, and the walls between rooms minus the doorways."
@@ -156,16 +252,17 @@ class TransportEnv(MultiAgentEnv):
         return segs
 
     def _spawn_agents(self, rng):
-        n, rooms = self.num_agents, list(range(self.num_rooms))
+        n, rooms = self.num_agents, sorted(self.near_rooms)                  # with a gate: on the box's side of it
         if self.spawn == 'apart': order = [int(r) for r in rng.permutation(rooms)]; spawn_rooms = [order[i % len(order)] for i in range(n)]
-        elif self.spawn == 'same_room': spawn_rooms = [int(rng.integers(self.num_rooms))] * n
-        else: spawn_rooms = [int(rng.integers(self.num_rooms)) for _ in range(n)]
+        elif self.spawn == 'same_room': spawn_rooms = [int(rng.choice(rooms))] * n
+        else: spawn_rooms = [int(rng.choice(rooms)) for _ in range(n)]
         out, r = [], self.agent_radius
         for room in spawn_rooms:
             for _try in range(500):
                 p = self._random_point(rng, room, r + 0.03)
                 if all(np.linalg.norm(p - b) > self.box_size * 0.75 + r + 0.05 for b in self.box_start) and \
-                   all(np.linalg.norm(p - q) > 2 * r + 0.03 for q in out): break
+                   all(np.linalg.norm(p - q) > 2 * r + 0.03 for q in out) and \
+                   (self.switch is None or np.any(np.abs(p - self.switch) > self.switch_size / 2 + r)): break
             out.append(p)
         return out
 
@@ -176,6 +273,10 @@ class TransportEnv(MultiAgentEnv):
         static = space.static_body
         for a, b in self._walls():
             s = pymunk.Segment(static, a, b, self.wall / 2); s.friction = 0.3; space.add(s)
+        self.gate_open = False
+        if self.gate:
+            self.gate_shape = pymunk.Segment(static, *self._gate_segment(), self.wall / 2); self.gate_shape.friction = 0.3
+            space.add(self.gate_shape)
         self.box_bodies = []
         for k, p in zip(self.box_needs, self.box_start):
             body = pymunk.Body(self.box_mass, pymunk.moment_for_box(self.box_mass, (self.box_size, self.box_size)))
@@ -210,12 +311,13 @@ class TransportEnv(MultiAgentEnv):
 
     @property
     def state_space(self) -> spaces.Space:
-        return spaces.Box(-np.inf, np.inf, (4 * self.num_agents + 4 * len(self.box_needs) + 2,), np.float32)
+        return spaces.Box(-np.inf, np.inf, (4 * self.num_agents + 4 * len(self.box_needs) + 2 + 3 * self.gate,), np.float32)
 
     def state(self) -> np.ndarray:
-        "Agents' positions and velocities, boxes' positions, angles and delivered flags, the zone's centre."
+        "Agents' positions and velocities, boxes' positions, angles and delivered flags, the zone's centre; with a gate, whether it is open and the switch's centre."
         boxes = np.concatenate([self.box_pos, self.box_angle[:, None], self.delivered[:, None]], 1)
-        return np.concatenate([self.agent_pos.ravel(), self.agent_vel.ravel(), boxes.ravel(), self.zone]).astype(np.float32)
+        gate = [[float(self.gate_open)], self.switch] if self.gate else []
+        return np.concatenate([self.agent_pos.ravel(), self.agent_vel.ravel(), boxes.ravel(), self.zone, *gate]).astype(np.float32)
 
     def _door_graph(self, goal, goal_room):
         "Shortest distances from every door to `goal` (in `goal_room`), moving through doorways."
@@ -260,8 +362,9 @@ class TransportEnv(MultiAgentEnv):
         self._distances = np.array([self._box_distance(i) for i in range(len(self.box_needs))])
         self.step_count = 0
         self._static_map()
-        obs = self._observations()
-        return obs, {a: {'delivered': 0, 'success': False} for a in range(self.num_agents)}
+        self._update_gate()
+        info = {'delivered': 0, 'success': False, **({'gate_open': self.gate_open} if self.gate else {})}
+        return self._observations(), {a: dict(info) for a in range(self.num_agents)}
 
     def step(self, actions: dict[AgentID, Any]):
         for a, (body, control) in enumerate(zip(self.agent_bodies, self.controls)):
@@ -270,6 +373,7 @@ class TransportEnv(MultiAgentEnv):
             if n > 1: u = u / n
             control.position = body.position                                 # drive the agent at velocity speed * u
             control.velocity = tuple(u * self.speed)
+        self._update_gate()
         for _ in range(self.substeps): self.space.step(self.dt / self.substeps)
         self.step_count += 1
         reward = 0.0
@@ -284,6 +388,7 @@ class TransportEnv(MultiAgentEnv):
         trunc = self.step_count >= self.max_steps and not success
         agents = range(self.num_agents)
         info = {'delivered': int(self.delivered.sum()), 'success': success}
+        if self.gate: self._update_gate(); info['gate_open'] = self.gate_open
         return (self._observations(), {a: reward for a in agents}, {a: success for a in agents},
                 {a: trunc for a in agents}, {a: dict(info) for a in agents})
 
@@ -297,6 +402,8 @@ class TransportEnv(MultiAgentEnv):
         room = (np.floor(Y / self.room_size) * self.rooms[1] + np.floor(X / self.room_size)).astype(int)
         img = np.empty((H, W, 3), np.uint8); img[:] = WALL; img[inside] = FLOOR   # outside the world: solid, like a wall
         img[(np.abs(X - self.zone[0]) <= self.zone_size / 2) & (np.abs(Y - self.zone[1]) <= self.zone_size / 2)] = ZONE
+        if self.gate:
+            img[(np.abs(X - self.switch[0]) <= self.switch_size / 2) & (np.abs(Y - self.switch[1]) <= self.switch_size / 2)] = SWITCH
         h = self.wall / 2
         for (x0, y0), (x1, y1) in self._walls():
             img[(X >= min(x0, x1) - h) & (X <= max(x0, x1) + h) & (Y >= min(y0, y1) - h) & (Y <= max(y0, y1) + h)] = WALL
@@ -318,8 +425,18 @@ class TransportEnv(MultiAgentEnv):
         return int((p[0] - o[0]) * ppu), int((o[1] - p[1]) * ppu)            # (col, row)
 
     def _draw(self, canvas) -> np.ndarray:
-        "The canvas with the boxes and agents on it."
+        "The canvas with the gate (when shut), the lit switch (when pressed), the boxes and the agents on it."
         img, X, Y, ppu = canvas['background'].copy(), canvas['X'], canvas['Y'], canvas['ppu']
+        if self.gate:
+            (x0, y0), (x1, y1) = self._gate_segment(); h = self.wall / 2
+            for (cx, cy), half, colour, show in (((x0 + x1) / 2, (y0 + y1) / 2), None, GATE, not self.gate_open), \
+                                                (tuple(self.switch), self.switch_size / 2, SWITCH_ON, self.on_switch()):
+                if not show: continue
+                hx, hy = ((abs(x1 - x0) / 2 + h, abs(y1 - y0) / 2 + h) if half is None else (half, half))
+                R = int(math.ceil(max(hx, hy) * ppu)) + 1
+                col, row = self._pixel(canvas, (cx, cy))
+                r0, r1, c0, c1 = max(row - R, 0), row + R + 1, max(col - R, 0), col + R + 1
+                img[r0:r1, c0:c1][(np.abs(X[r0:r1, c0:c1] - cx) <= hx) & (np.abs(Y[r0:r1, c0:c1] - cy) <= hy)] = colour
         for i, (body, *_) in enumerate(self.box_bodies):
             if self.delivered[i]: continue
             c, a, h = np.array(body.position), body.angle, self.box_size / 2
@@ -356,7 +473,7 @@ class TransportEnv(MultiAgentEnv):
         seen = (X >= 0) & (X < self.width) & (Y >= 0) & (Y < self.height)
         h, x0, x1, y0, y1 = self.wall / 2, X.min(), X.max(), Y.min(), Y.max()
         px, py = X - o[0], Y - o[1]
-        for A, B in self._walls():
+        for A, B in self._walls() + ([self._gate_segment()] if self.gate and not self.gate_open else []):   # a shut gate is opaque
             A, B = np.array(A, float), np.array(B, float)
             if max(A[0], B[0]) + h < x0 or min(A[0], B[0]) - h > x1 or max(A[1], B[1]) + h < y0 or min(A[1], B[1]) - h > y1:
                 continue                                                      # outside the image: casts no shadow in it

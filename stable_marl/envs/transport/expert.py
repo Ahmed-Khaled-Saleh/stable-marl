@@ -32,7 +32,7 @@ def _blocked(p, q, centre, angle, half):
 
 # %% ../../../nbs/envs/transport/01_expert.ipynb #27023b4a
 class TransportExpert:
-    "Teams of agents fetch the boxes: each box gets the agents it needs (nearest first), who meet behind it and push it home."
+    "Teams of agents fetch the boxes: each box gets the agents it needs (nearest first), who meet behind it and push it home; with a gate, one agent holds its switch."
     BEHAVIOURS = ('expert', 'noisy', 'random')
 
     def __init__(
@@ -40,7 +40,9 @@ class TransportExpert:
         weights: dict | None = None, # Probability of each behaviour per episode: 'expert', 'noisy' (action noise), 'random'
         noise: float = 0.3, # Std of the Gaussian added to actions by 'noisy'
         seed: int | None = None, # Seed of the policy's randomness
+        lead: float | tuple = (-0.6, 0.6), # With a gate: the holder sets off when the box is this much closer to the gate than it is to the switch (a range: drawn per episode; below 0 it is late)
     ):
+        self.lead = lead
         self.weights = weights or {'expert': 1.0}
         self.noise, self.rng = noise, np.random.default_rng(seed)
         self._episodes = {}
@@ -56,6 +58,10 @@ class TransportExpert:
     def _assign(self, env, state):
         "Teams: for each box still out (most demanding first), the nearest agents not yet in a team."
         free, teams = set(range(env.num_agents)), {}
+        if env.gate:                                                          # the agent nearest the switch holds it
+            if state.get('holder') is None:
+                state['holder'] = min(free, key=lambda a: env.route(env.agent_pos[a], env.switch)[0])
+            free.discard(state['holder'])
         for i in sorted(np.flatnonzero(~env.delivered), key=lambda i: -env.box_needs[i]):
             k = env.box_needs[i]
             if len(free) < k: continue
@@ -64,14 +70,43 @@ class TransportExpert:
         state['teams'], state['delivered'], state['pushing'] = teams, env.delivered.copy(), {}
 
     def intent(self, env) -> dict:
-        "Each agent's box (-1: none), the box's next waypoint and the agent's slot behind it."
+        "Each agent's role ('push', 'wait', 'switch' or 'none'), its box (-1: none), where it is going ('waypoint': the box's next waypoint, or the switch) and its slot (behind the box, or on the switch)."
         state = self._episode(env)
         if state['teams'] is None or (state['delivered'] != env.delivered).any(): self._assign(env, state)
-        out = {a: {'box': -1} for a in range(env.num_agents)}
+        out = {a: {'role': 'none', 'box': -1} for a in range(env.num_agents)}
         for i, team in state['teams'].items():
             target, slots = self._plan(env, i, team)
-            for a in team: out[a] = {'box': i, 'waypoint': target, 'slot': slots[a]}
+            for a in team: out[a] = {'role': 'push', 'box': i, 'waypoint': target, 'slot': slots[a]}
+        if env.gate and not self._released(env, state):
+            h = state['holder']
+            if self._called(env, state): out[h] = {'role': 'switch', 'box': -1, 'waypoint': env.switch.copy(), 'slot': env.switch.copy()}
+            else: out[h] = {'role': 'wait', 'box': -1, 'waypoint': env.agent_pos[h].copy(), 'slot': env.switch.copy()}
         return out
+
+    def _called(self, env, state) -> bool:
+        "Whether the holder should set off for the switch: when the box would reach the gate about when it gets there (then it stays so)."
+        if state.get('called'): return True
+        a, b, c, _ = env.doors[env.gate_door]
+        box = env.route(env.box_pos[0], c, a if a in env.near_rooms else b)[0]
+        team = [m for t in state['teams'].values() for m in t]
+        if team and not state['pushing'].get(0):                                # its pushers still have to get to it
+            box += max(env.route(env.agent_pos[m], env.box_pos[0])[0] for m in team)
+        walk = env.route(env.agent_pos[state['holder']], env.switch)[0]
+        if 'lead' not in state:
+            state['lead'] = float(self.rng.uniform(*self.lead)) if isinstance(self.lead, tuple) else float(self.lead)
+        state['called'] = bool(box <= walk + state['lead'] or state.get('at_gate'))   # late or not: a box waiting at the gate calls it
+        return state['called']
+
+    def _released(self, env, state) -> bool:
+        "Whether the switch can be let go: the box and its team are through the gate (then it stays so)."
+        if state.get('released'): return True
+        _, _, c, n = env.doors[env.gate_door]
+        past = lambda p, m: env.room_at(p) not in env.near_rooms and env.gate_side * np.dot(p - c, n) < -m   # in a far room, clear of the gate
+        team = [a for t in state['teams'].values() for a in t]
+        done = (env.delivered[0] or past(env.box_pos[0], env.box_size / 2 + 0.12)) and \
+               all(past(env.agent_pos[a], env.agent_radius + 0.08) for a in team)
+        state['released'] = bool(done)
+        return state['released']
 
     def _box_target(self, env, i, state=None):
         "Where box i goes next: towards the next doorway, sideways onto its axis, through it (until clear), or the zone."
@@ -80,11 +115,18 @@ class TransportExpert:
         if i in crossing:                                                     # going through a doorway: until clear of the wall
             door, s, best, since = crossing[i]
             _, _, c, n = env.doors[door]
-            along = s * np.dot(b - c, n)
+            t = np.array([-n[1], n[0]])
+            along, lat = s * np.dot(b - c, n), np.dot(b - c, t)
             if along < best - 0.01: best, since = along, env.step_count
             crossing[i] = (door, s, best, since)
-            if along > -0.28 and env.step_count - since < 15: return c - s * n * 0.4
-            del crossing[i]                                                   # clear of the wall, or stuck: think again
+            if env.gate and door == env.gate_door and not env.gate_open and along > 0:
+                if state is not None: state['at_gate'] = True                 # waiting: the holder must come
+                return b - s * n * 1e-4                                       # at a shut gate: wait for it to open
+            alone = env.box_needs[i] == 1                                      # one pusher: the box drifts sideways, so steer
+            drifted = alone and abs(lat) > 0.04 and along > env.box_size / 2 + env.wall   # off the axis before the wall: line it up again
+            if along > -0.28 and env.step_count - since < 15 and not drifted:
+                return c - s * n * 0.4 - t * lat * (2 if alone else 0)        # through (one pusher: steering back onto the axis)
+            del crossing[i]                                                   # clear of the wall, stuck, or off the axis: think again
         _, door = env.route(b, env.zone, env.zone_room)
         if door is None: return env.zone.copy()
         _, _, c, n = env.doors[door]
@@ -92,7 +134,10 @@ class TransportExpert:
         t = np.array([-n[1], n[0]])
         along, lat = s * np.dot(b - c, n), np.dot(b - c, t)
         if along > 0.45: return c + s * n * 0.32                              # towards the doorway
-        if abs(lat) > 0.015: return b - lat * t                               # sideways, onto the doorway's axis
+        if abs(lat) > 0.015 and along > env.box_size / 2 + env.wall: return b - lat * t   # sideways onto the doorway's axis (not once in it)
+        if env.gate and door == env.gate_door and not env.gate_open:          # lined up at a shut gate: wait
+            if state is not None: state['at_gate'] = True                     # (and the holder must come)
+            return b - s * n * 1e-4
         crossing[i] = (door, s, along, env.step_count)
         return c - s * n * 0.4                                                # then through, and on until clear of the wall
 
@@ -146,6 +191,16 @@ class TransportExpert:
         dist = np.linalg.norm(delta)
         return delta / dist if dist > step else delta / step
 
+    def _clear_of_box(self, env, a):
+        "Stand still, unless the box or its pushers are close: then step away from them."
+        p = env.agent_pos[a]
+        others = [env.box_pos[0]] + [env.agent_pos[o] for o in range(env.num_agents) if o != a]
+        d = [p - q for q in others]
+        close = [v for v in d if np.linalg.norm(v) < env.box_size + 0.15]
+        if not close: return np.zeros(2)
+        v = sum(close); n = np.linalg.norm(v)
+        return v / n if n > 1e-6 else np.zeros(2)
+
     def act(self, env) -> list:
         state = self._episode(env)
         if state['behaviour'] == 'random':                                    # a smooth random walk
@@ -162,10 +217,22 @@ class TransportExpert:
             state['pushing'][i] = ready[i]
         for a in range(env.num_agents):
             it = intent[a]
+            if it['role'] == 'wait':                                          # not yet: keep out of the box's way
+                actions.append(self._clear_of_box(env, a)); continue
+            if it['role'] == 'switch':                                        # to the switch, and stay on it
+                p = env.agent_pos[a]
+                on = np.all(np.abs(p - env.switch) <= env.switch_size / 2 - 0.03)
+                actions.append((env.switch - p) / step if on else self._go(env, a, env.switch)); continue
+            if env.gate and a == state.get('holder') and state.get('released'):   # let go: step off the switch
+                p = env.agent_pos[a]
+                away = env.room_centre(env.room_at(env.switch))
+                if np.linalg.norm(away - env.switch) < env.switch_size: away = env.switch + np.array([env.switch_size, 0.0])
+                actions.append(self._go(env, a, away) if np.all(np.abs(p - env.switch) <= env.switch_size / 2 + env.agent_radius) else np.zeros(2)); continue
             if it['box'] < 0: actions.append(np.zeros(2)); continue
             slot, target = it['slot'], it['waypoint']
             if ready[it['box']]:                                              # everyone in place: push towards the target
                 d = target - env.box_pos[it['box']]; dist = np.linalg.norm(d); d = d / (dist + 1e-9)
+                if dist < 1e-3: actions.append((slot - env.agent_pos[a]) / step); continue   # waiting (a shut gate): hold
                 g = float(np.clip(dist / step, 0.15, 1.0))                     # slow down near the target: no overshoot
                 u = (slot + d * step * g - env.agent_pos[a]) / step
             else: u = self._go(env, a, slot)
