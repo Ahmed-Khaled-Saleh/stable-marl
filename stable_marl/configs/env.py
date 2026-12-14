@@ -7,7 +7,8 @@ Docs: https://Ahmed-Khaled-Saleh.github.io/stable-marl/configs/env.html.md"""
 # %% auto #0
 __all__ = ['ENV_CONFIGS', 'WRAPPER_CONFIGS', 'CONFIG_DIR', 'MultiGridEnvConfig', 'BlockedUnlockPickupEnvConfig', 'EmptyEnvConfig',
            'LockedHallwayEnvConfig', 'PlaygroundEnvConfig', 'RedBlueDoorsEnvConfig', 'FindGoalEnvConfig',
-           'PettingZooWrapperConfig', 'TorchRLWrapperConfig', 'register_configs', 'write_yaml_configs']
+           'PettingZooWrapperConfig', 'TorchRLWrapperConfig', 'RoomMazeEnvConfig', 'register_configs',
+           'write_yaml_configs']
 
 # %% ../../nbs/configs/00_env.ipynb #c9df5b42
 import os
@@ -123,6 +124,25 @@ class TorchRLWrapperConfig:
     env: Any = MISSING                 # an env config (see `register_configs`)
 
 
+@dataclass
+class RoomMazeEnvConfig(MultiGridEnvConfig):
+    _target_: str = "stable_marl.envs.multigrid.RoomMazeEnv"
+    rooms: int = 3                     # rooms per side (the grid: rooms * (room_size + 1) + 1 cells wide)
+    room_size: int = 9
+    extra_doors: int = 0               # doorways beyond the spanning tree
+    door_width: int = 1
+    num_obstacles: int = 9
+    n_clutter: int = 18
+    min_goal_spawn_distance: int = 20  # shortest-path steps
+    spawn: str = "anywhere"            # 'anywhere' or 'same_room'
+    max_steps: int = 300
+    see_through_walls: bool = False
+    allow_agent_overlap: bool = False
+    joint_reward: bool = False
+    success_termination_mode: str = "all"
+    failure_termination_mode: str = "all"
+
+
 # %% ../../nbs/configs/00_env.ipynb #d4f9ae9b
 # Config name -> dataclass, per Hydra config group
 ENV_CONFIGS = {
@@ -132,6 +152,7 @@ ENV_CONFIGS = {
     'playground': PlaygroundEnvConfig,
     'redbluedoors': RedBlueDoorsEnvConfig,
     'findgoal': FindGoalEnvConfig,
+    'roommaze': RoomMazeEnvConfig,
 }
 WRAPPER_CONFIGS = {
     'pettingzoo': PettingZooWrapperConfig,

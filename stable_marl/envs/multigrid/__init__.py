@@ -6,7 +6,7 @@ Docs: https://Ahmed-Khaled-Saleh.github.io/stable-marl/envs/multigrid/init.html.
 
 # %% auto #0
 __all__ = ['CONFIGURATIONS', 'MultiGridEnv', 'BlockedUnlockPickupEnv', 'EmptyEnv', 'LockedHallwayEnv', 'PlaygroundEnv',
-           'RedBlueDoorsEnv', 'FindGoalEnv', 'GoToGoalPolicy', 'MixedPolicy']
+           'RedBlueDoorsEnv', 'FindGoalEnv', 'GoToGoalPolicy', 'MixedPolicy', 'RoomMazeEnv', 'RoomTourPolicy']
 
 # %% ../../../nbs/envs/multigrid/10_init.ipynb #8e9f1e04
 """
@@ -38,6 +38,8 @@ Configurations
 * `Red Blue Doors <./stable_marl.envs.multigrid.redbluedoors>`_
     * `MultiGrid-RedBlueDoors-6x6-v0`
     * `MultiGrid-RedBlueDoors-8x8-v0`
+* `Room Maze <./stable_marl.envs.multigrid.roommaze>`_
+    * `MultiGrid-RoomMaze-31x31-v0`
 """
 
 
@@ -50,9 +52,11 @@ from .playground import PlaygroundEnv
 from .redbluedoors import RedBlueDoorsEnv
 from .findgoal import FindGoalEnv
 from .expert import GoToGoalPolicy, MixedPolicy
+from .roommaze import RoomMazeEnv, RoomTourPolicy
 
 _all_ = ['MultiGridEnv', 'BlockedUnlockPickupEnv', 'EmptyEnv', 'LockedHallwayEnv',
-         'PlaygroundEnv', 'RedBlueDoorsEnv', 'FindGoalEnv', 'GoToGoalPolicy', 'MixedPolicy']
+         'PlaygroundEnv', 'RedBlueDoorsEnv', 'FindGoalEnv', 'GoToGoalPolicy', 'MixedPolicy',
+         'RoomMazeEnv', 'RoomTourPolicy']
 
 # %% ../../../nbs/envs/multigrid/10_init.ipynb #8c035681
 CONFIGURATIONS = {
@@ -69,7 +73,8 @@ CONFIGURATIONS = {
     'MultiGrid-Playground-v0': (PlaygroundEnv, {}),
     'MultiGrid-RedBlueDoors-6x6-v0': (RedBlueDoorsEnv, {'size': 6}),
     'MultiGrid-RedBlueDoors-8x8-v0': (RedBlueDoorsEnv, {'size': 8}),
-    'MultiGrid-FindGoal-15x15-v0': (FindGoalEnv, {'size': 15})
+    'MultiGrid-FindGoal-15x15-v0': (FindGoalEnv, {'size': 15}),
+    'MultiGrid-RoomMaze-31x31-v0': (RoomMazeEnv, {}),   # 3 x 3 rooms of 9 x 9
 }
 
 

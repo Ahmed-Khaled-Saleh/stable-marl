@@ -1,0 +1,26 @@
+# Default config of stable_marl.envs.multigrid.RoomMazeEnv
+# Generated from stable_marl.configs.env.RoomMazeEnvConfig (nbs/04_configs.env.ipynb) -- edit the dataclass, not this file.
+_target_: stable_marl.envs.multigrid.RoomMazeEnv
+_convert_: all
+agents: 1
+agent_view_size: 7
+see_through_walls: false
+allow_agent_overlap: false
+obs_mode: ego
+render_mode: null
+screen_size: 640
+highlight: true
+tile_size: 32
+agent_pov: false
+rooms: 3
+room_size: 9
+extra_doors: 0
+door_width: 1
+num_obstacles: 9
+n_clutter: 18
+min_goal_spawn_distance: 20
+spawn: anywhere
+max_steps: 300
+joint_reward: false
+success_termination_mode: all
+failure_termination_mode: all
