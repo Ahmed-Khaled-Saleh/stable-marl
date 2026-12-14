@@ -217,7 +217,8 @@ class RoomTourPolicy(MixedPolicy):
     `MixedPolicy`'s behaviours, plus `room_tour` (for `RoomMazeEnv`): the rooms are shared out among the agents,
     each visiting its own in turn (the next one the nearest of the free ones to its last, or a random one with
     probability `tour_noise`), until the goal is seen (in an agent's own view, or any agent's with
-    `share_sightings`); then the shortest path to it. A division of labour, as a search with perfect communication
+    `share_sightings`); then the shortest path to it. With `look_around` (off by default), an agent arriving at a room's centre turns
+    right three times first, so its forward view sweeps the room (else a goal beside or behind it goes unseen). A division of labour, as a search with perfect communication
     would have it; `intent` gives each agent's current room (its subgoal).
     """
     BEHAVIOURS = MixedPolicy.BEHAVIOURS + ('room_tour',)
@@ -229,12 +230,14 @@ class RoomTourPolicy(MixedPolicy):
         tour_noise: float = 0.2, # Probability that a tour's next room is a random one, not the nearest
         tour_epsilon: float = 0.05, # Probability of a uniform action in `room_tour`, per agent and step
         share_sightings: bool = True, # Whether an agent heads for the goal once any agent has seen it (else: once it has)
+        look_around: bool = False, # Whether an agent turns a full circle (3 right turns) on reaching each room's centre
         seed: int | None = None, # Seed of the behaviours, tours, waypoints and random actions
         **kwargs,
     ):
         weights = weights or {'random': 0.1, 'epsilon_expert': 0.3, 'waypoint': 0.2, 'room_tour': 0.4}
         super().__init__(weights=weights, epsilon=epsilon, seed=seed, **kwargs)
         self.tour_noise, self.tour_epsilon, self.share_sightings = tour_noise, tour_epsilon, share_sightings
+        self.look_around = look_around
 
     def _episode(self, env) -> dict:
         fresh = (state := self._episodes.get(id(env))) is None or state['grid'] is not env.grid
@@ -242,6 +245,7 @@ class RoomTourPolicy(MixedPolicy):
         if fresh and state['behaviour'] == 'room_tour':
             state['tours'] = self._tours(env)
             state['seen'] = np.zeros(len(env.agents), bool)
+            state['turns'] = np.zeros(len(env.agents), int)            # right turns left in a look around
         return state
 
     def _tours(self, env) -> list[list[int]]:
@@ -318,6 +322,11 @@ class RoomTourPolicy(MixedPolicy):
             tour = state['tours'][i]
             while tour and not going[i] and pos == env.room_centre(tour[0]):
                 tour.pop(0)                                            # arrived: the next room
+                state['turns'][i] = 3 if self.look_around else 0       # after a look around
+            if state['turns'][i] and not going[i] and not agent.state.terminated:
+                state['turns'][i] -= 1
+                actions.append(int(Action.right))
+                continue
             distance = to_goal if going[i] or not tour else self._distances(env, state, env.room_centre(tour[0]))
             action = GoToGoalPolicy._agent_action(env, agent, distance)
             blocked = action == int(Action.forward) and tuple(int(v) for v in agent.front_pos) in occupied

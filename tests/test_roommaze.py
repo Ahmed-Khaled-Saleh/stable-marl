@@ -110,9 +110,37 @@ def test_experts():
           f'{np.mean([ok for ok, _ in tours_ok]):.0%} of 10 episodes; tours share out the rooms')
 
 
+def test_look_around():
+    "Arrived at a room's centre (its tour shortened), an agent turns right three times, unless it heads for the goal."
+    from stable_marl.envs.multigrid.core.actions import Action
+    env, checked = RoomMazeEnv(agents=2), 0
+    for seed in range(5):
+        policy = RoomTourPolicy(weights={'room_tour': 1}, tour_epsilon=0, look_around=True, seed=seed)
+        env.reset(seed=seed)
+        policy.act(env)
+        state = policy._episodes[id(env)]
+        lengths, pending = [len(t) for t in state['tours']], [[] for _ in env.agents]
+        for _ in range(env.max_steps):
+            actions = policy.act(env)
+            going = state['seen'].any()
+            for i, t in enumerate(state['tours']):
+                if len(t) < lengths[i] and not going:
+                    pending[i] = [int(Action.right)] * 3           # just arrived: three right turns, from this step
+                if pending[i] and not going:
+                    assert actions[i] == pending[i].pop(), (seed, i, actions[i])
+                    checked += 1
+                lengths[i] = len(t)
+            _, _, term, _, _ = env.step(dict(enumerate(actions)))
+            if all(term.values()):
+                break
+    assert checked > 0
+    print(f'  look around: {checked} turns checked, three right turns on reaching each room')
+
+
 if __name__ == '__main__':
     test_registered()
     test_layouts()
     test_spawns()
     test_experts()
+    test_look_around()
     print('All RoomMaze tests passed.')
