@@ -37,6 +37,7 @@ def _blocked(p, q, centre, angle, half):
 class _Rescue:
     "Gets a jammed box to the zone by straight pushes along x or y, planned on a grid: only pushes whose pushers' places are free of walls, and that the pushers can reach."
     CELL, TURN = 0.04, 0.4                                                     # the grid's step; what changing direction costs (a distance)
+    CLEAR, CLOSE = 0.26, 3.                                                    # nearer than this to a wall, a step costs so many times more: a box drifts, and one at a wall cannot be pushed off it
     SHIFTS = (0., 0.03, -0.03)                                                 # the pushers may stand this far off the box's middle, where a wall needs it
     DIRS = np.array([[1, 0], [0, 1], [-1, 0], [0, -1]])
 
@@ -54,6 +55,7 @@ class _Rescue:
         self.shift = 0.
         self.Q = np.full((4, ny, nx), np.inf)                                # as V, but pushing on (not turning first)
         moves = []
+        step = g * np.where(self._free(self.X, self.Y, self.CLEAR), 1., 1. + self.CLOSE)
         n = nx * ny; idx = np.arange(n).reshape(ny, nx); src, dst, cost = [], [], []
         for d, (dx, dy) in enumerate(self.DIRS):
             ok = np.zeros_like(fits)
@@ -63,14 +65,14 @@ class _Rescue:
             keep = (jx >= 0) & (jx < nx) & (jy >= 0) & (jy < ny); iy, ix, jy, jx = iy[keep], ix[keep], jy[keep], jx[keep]
             keep = fits[jy, jx]
             moves.append((iy[keep], ix[keep], jy[keep], jx[keep]))
-            src.append(idx[iy, ix][keep] + d * n); dst.append(idx[jy, jx][keep] + d * n); cost.append(np.full(keep.sum(), g))
+            src.append(idx[iy, ix][keep] + d * n); dst.append(idx[jy, jx][keep] + d * n); cost.append(step[jy, jx][keep])
             for e in range(4):
                 if e != d: src.append(idx.ravel() + d * n); dst.append(idx.ravel() + e * n); cost.append(np.full(n, self.TURN))
         zone = idx[(np.abs(self.X - env.zone[0]) < env.zone_size / 2 - env.box_size / 4) & (np.abs(self.Y - env.zone[1]) < env.zone_size / 2 - env.box_size / 4) & fits]
         for d in range(4): src.append(zone + d * n); dst.append(np.full(len(zone), 4 * n)); cost.append(np.full(len(zone), 1e-6))
         back = coo_matrix((np.concatenate(cost), (np.concatenate(dst), np.concatenate(src))), shape=(4 * n + 1,) * 2).tocsr()
         self.V = dijkstra(back, indices=4 * n)[:-1].reshape(4, ny, nx)        # the cost left, from every place and direction
-        for d, (iy, ix, jy, jx) in enumerate(moves): self.Q[d, iy, ix] = g + self.V[d, jy, jx]
+        for d, (iy, ix, jy, jx) in enumerate(moves): self.Q[d, iy, ix] = step[jy, jx] + self.V[d, jy, jx]
 
     def _free(self, X, Y, r):
         "Where a square of half side `r` touches nothing solid."
@@ -255,8 +257,11 @@ class TransportExpert(ExpertPolicy):
         return state['called']
 
     def _released(self, env, state) -> bool:
-        "Whether the switch can be let go: the box and its team are through the gate (then it stays so)."
-        if state.get('released'): return True
+        "Whether the switch can be let go: the box and its team are through the gate (then it stays so, unless the gate shut a pusher out)."
+        if state.get('released'):
+            shut_out = not env.gate_open and not env.delivered[0] and any(env.room_at(env.agent_pos[a]) in env.box_rooms for t in state['teams'].values() for a in t)
+            if not shut_out: return True
+            state['released'] = False                                         # back to the switch
         _, _, c, n = env.doors[env.gate_door]
         side = env.gate_side if env.box_rooms is env.near_rooms else -env.gate_side   # the side the box comes from
         past = lambda p, m: env.room_at(p) not in env.box_rooms and side * np.dot(p - c, n) < -m   # in a room beyond, clear of the gate

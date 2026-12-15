@@ -213,6 +213,25 @@ def test_collect():
     print(f'  collect: World.collect stores pixels, goal images, actions and intents ({", ".join(sorted(roles))})')
 
 
+def test_recorded_step():
+    from test_transport import check_restore, check_restore_errors
+    worst = max(check_restore('GateNav-3x3-v0', GateNavExpert, 15, 25, ({'distractors': 1}, {'rooms': (2, 2)}, {'extra_doors': 1})),
+                check_restore('GateNav-3x3-v0', GateNavExpert, 15, 20, (), in_round=1, rounds=None, max_steps=300, distractors=2),
+                check_restore('GateNav-3x3-3Agents-v0', GateNavExpert, 15, 25, (), distractors=1))
+    env = GateNavEnv(smooth=1); env.reset(seed=0)
+    check_restore_errors(env, {'state': env.state(), 'seed': np.array([0]), 'round': np.array([0]), 'terminated': np.array([False])})
+    print(f'  recorded step: evaluation starts there (state and images equal, distractors too), the recorded actions stay within {worst:.3f} of the recording')
+
+
+def test_extra_doors():
+    env = make('GateNav-3x3-v0', extra_doors=2, smooth=1, image_size=16)
+    for seed in range(200): env.reset(seed=seed); assert len(env.doors) == env.num_rooms + 1
+    try: make('GateNav-2x2-v0', extra_doors=1, smooth=1, image_size=16).reset(seed=0)
+    except RuntimeError as e: assert 'extra_doors=1' in str(e)                   # the four rooms are a ring: no doorway is the only way
+    else: raise AssertionError('a gate that can be walked around')
+    print('  extra doors: a gate fits in 200 of 200 layouts with 2; where none can fit, the error says why')
+
+
 if __name__ == '__main__':
     test_registered()
     test_layouts()
@@ -225,4 +244,6 @@ if __name__ == '__main__':
     test_rounds()
     test_floors()
     test_collect()
+    test_recorded_step()
+    test_extra_doors()
     print('All gate navigation tests passed.')

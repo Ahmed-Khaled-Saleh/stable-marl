@@ -74,6 +74,8 @@ class TransportEnv(MultiAgentEnv):
         switch_size: float = 0.22, # Side of the (square) switch plate
         rounds: int | None = 1, # Tasks per episode, one after the other: when one is done, the next starts where the agents stand (None: until `max_steps`)
         floors: str = 'plain', # 'plain': the same floor everywhere; 'rooms': each room's floor has its own light tint, so an image tells which room it shows (up to 9 rooms)
+        goal_success: str = 'boxes', # When an episode starts from a recorded step (`reset_options_from_dataset`): done when the 'boxes' are where they were at the goal step, or 'all': the agents too. A delivery always counts
+        goal_tolerance: float = 0.1, # ... within this distance
     ):
         assert all(1 <= k <= agents for k in boxes), f"every box needs between 1 and {agents} agents: {boxes}"
         assert spawn in ('apart', 'anywhere', 'same_room') and see in ('sight', 'room', 'all')
@@ -91,6 +93,8 @@ class TransportEnv(MultiAgentEnv):
         assert rounds is None or rounds >= 1
         assert floors in ('plain', 'rooms') and (floors == 'plain' or rooms[0] * rooms[1] <= len(ROOM_COLOURS)), f"floors must be 'plain' or, up to {len(ROOM_COLOURS)} rooms, 'rooms'"
         self.rounds, self.floors = rounds, floors
+        assert goal_success in ('boxes', 'all')
+        self.goal_success, self.goal_tolerance = goal_success, goal_tolerance
         self.width, self.height = self.rooms[1] * room_size, self.rooms[0] * room_size
         self.ppu = image_size / view                                          # pixels per world unit
         S = image_size
@@ -169,18 +173,23 @@ class TransportEnv(MultiAgentEnv):
             self.box_start.append(p)
 
     def _gen_layout(self, rng):
-        self._gen_rooms(rng)
-        self._place_boxes(rng)
-        self.gate_door, self.switch, self.near_rooms = None, None, set(range(self.num_rooms))
-        if self.gate and not self._place_gate(rng):                           # no doorway fits: draw the zone and box again
-            for _ in range(100):
-                self.zone_room = int(rng.integers(self.num_rooms))
-                self.zone = self._random_point(rng, self.zone_room, self.zone_size / 2 + 0.05)
-                room = int(rng.choice([i for i in range(self.num_rooms) if i != self.zone_room]))
-                self.box_start = [self._random_point(rng, room, self._box_margin)]
-                if self._place_gate(rng): break
-            else: raise RuntimeError('no layout with a gate found')
+        for _ in range(100):                                                  # other doorways if no gate fits these (with `extra_doors`)
+            self._gen_rooms(rng)
+            self._place_boxes(rng)
+            self.gate_door, self.switch, self.near_rooms = None, None, set(range(self.num_rooms))
+            if not self.gate or self._place_gate(rng) or self._redraw_for_gate(rng): break
+        else: raise RuntimeError(f'no layout with a gate found: with rooms={self.rooms} and extra_doors={self.extra_doors} there may be no doorway that is the only way')
         self.box_rooms = self.near_rooms                                      # the rooms on the box's side of the gate
+
+    def _redraw_for_gate(self, rng) -> bool:
+        "No doorway fits a gate: the zone and box drawn again, until one does."
+        for _ in range(100):
+            self.zone_room = int(rng.integers(self.num_rooms))
+            self.zone = self._random_point(rng, self.zone_room, self.zone_size / 2 + 0.05)
+            room = int(rng.choice([i for i in range(self.num_rooms) if i != self.zone_room]))
+            self.box_start = [self._random_point(rng, room, self._box_margin)]
+            if self._place_gate(rng): return True
+        return False
 
     def _rooms_on_way(self, path) -> set:
         "The rooms the box's way `path` (see `_box_path`) crosses, its ends included."
@@ -188,7 +197,7 @@ class TransportEnv(MultiAgentEnv):
 
     def _next_round(self) -> bool:
         "A new zone and new boxes; everything else stays. With a gate, the box is on the pushers' side (after a delivery, usually the far one) and the zone on the other. False if it cannot be done: nobody is left on the switch's side."
-        rng, agents = self._round_rng, self.agent_pos
+        rng, agents = self._rng_of_round(), self.agent_pos
         if not self.gate: self._place_boxes(rng, agents)
         else:
             near, far = self.near_rooms, set(range(self.num_rooms)) - self.near_rooms
@@ -211,6 +220,7 @@ class TransportEnv(MultiAgentEnv):
         "At the end of a step, `over`: whether the round's task is done. Starts the next round if there is one; returns (terminated, truncated)."
         if over:
             self.round += 1
+            if self.targets is not None: return True, False                   # from a recorded step: its goal is all there is to do
             if self.rounds is not None and self.round >= self.rounds: return True, False
             if not self._next_round(): return False, True
         return False, self.step_count >= self.max_steps
@@ -386,13 +396,74 @@ class TransportEnv(MultiAgentEnv):
 
     @property
     def state_space(self) -> spaces.Space:
-        return spaces.Box(-np.inf, np.inf, (4 * self.num_agents + 4 * len(self.box_needs) + 2 + 3 * self.gate,), np.float32)
+        return spaces.Box(-np.inf, np.inf, (4 * self.num_agents + 7 * len(self.box_needs) + 2 + 3 * self.gate,), np.float32)
 
     def state(self) -> np.ndarray:
-        "Agents' positions and velocities, boxes' positions, angles and delivered flags, the zone's centre; with a gate, whether it is open and the switch's centre."
+        "Agents' positions and velocities, boxes' positions, angles and delivered flags, the zone's centre; with a gate, whether it is open and the switch's centre; last, the boxes' velocities (x, y and turning)."
         boxes = np.concatenate([self.box_pos, self.box_angle[:, None], self.delivered[:, None]], 1)
         gate = [[float(self.gate_open)], self.switch] if self.gate else []
-        return np.concatenate([self.agent_pos.ravel(), self.agent_vel.ravel(), boxes.ravel(), self.zone, *gate]).astype(np.float32)
+        moving = [[*b.velocity, b.angular_velocity] if not self.delivered[i] else [0., 0., 0.] for i, (b, *_) in enumerate(self.box_bodies)]
+        return np.concatenate([self.agent_pos.ravel(), self.agent_vel.ravel(), boxes.ravel(), self.zone, *gate, np.ravel(moving)]).astype(np.float32)
+
+    # --- starting from a recorded step -----------------------------------------------------------------------
+    def reset_options_from_dataset(self, init_row: dict, goal_row: dict) -> dict:
+        """
+        Reset options to start from a recorded step, `init_row` (a dataset row with `state`, `seed` and `round`; reset with that
+        seed), and to end at a later one of the same episode and round, `goal_row` (`goal_state`, `goal_round`, `goal_terminated`).
+        """
+        number = lambda row, k, default=0: int(np.asarray(row.get(k, default)).reshape(-1)[0])
+        if number(init_row, 'seed', -1) < 0:
+            raise ValueError("Restoring a recorded step needs the episode's reset seed: collect with a `seed`")
+        ended = number(goal_row, 'goal_terminated'); late = number(goal_row, 'goal_round') - number(init_row, 'round') - ended
+        if late or number(init_row, 'terminated'):
+            raise ValueError('the recorded start and goal must be in the same round of the episode (its task changes between rounds)')
+        return {'dataset_state': {'state': np.asarray(init_row['state'], float), 'round': number(init_row, 'round'), 'step': number(init_row, 'step_idx'),
+                                  'goal_state': np.asarray(goal_row['goal_state'], float), 'ended': bool(ended)}}
+
+    def _restore(self, rec: dict):
+        "Put the environment, just reset with the episode's seed, in the recorded step `rec`; its goal: the recorded `goal_state`."
+        state, goal, n = rec['state'], rec['goal_state'], self.num_agents
+        if state.shape != self.state_space.shape or goal.shape != state.shape:
+            raise ValueError(f'the recorded state has {state.shape} numbers, this environment {self.state_space.shape}: other settings?')
+        for body, p, v in zip(self.agent_bodies, state[:2 * n].reshape(n, 2), state[2 * n:4 * n].reshape(n, 2)):
+            body.position, body.velocity = tuple(p), tuple(v)
+        gate_open = self._restore_task(state, goal, rec)
+        if self.gate and gate_open != self.gate_open:
+            (self.space.remove if gate_open else self.space.add)(self.gate_shape); self.gate_open = gate_open
+        self._static_map()
+        if self._at_targets():
+            raise ValueError('the recorded start is already at its goal (nothing that counts for success moves in between): choose steps further apart')
+
+    def _restore_task(self, state, goal, rec) -> bool:
+        "The boxes, the zone and the goal, from the recorded states; returns whether the gate was open."
+        n, m = self.num_agents, len(self.box_needs)
+        boxes, rest = state[4 * n:4 * n + 4 * m].reshape(m, 4), state[4 * n + 4 * m:]
+        if self.gate and not np.allclose(rest[3:5], self.switch, atol=1e-4):
+            raise ValueError('the recorded layout is not the one this seed gives: other settings?')
+        self.zone = rest[:2].copy(); self.zone_room = self.room_at(self.zone)
+        if rec['round'] == 0 and not np.allclose(self.zone, self._first_zone, atol=1e-4):
+            raise ValueError('the recorded layout is not the one this seed gives: other settings?')
+        if self.gate and self.zone_room in self.near_rooms: self.box_rooms = set(range(self.num_rooms)) - self.near_rooms   # on its way back
+        self.box_start = [b[:2].copy() for b in boxes]
+        for i, ((body, *joints), b, v) in enumerate(zip(self.box_bodies, boxes, state[-3 * m:].reshape(m, 3))):
+            body.position, body.angle, body.velocity, body.angular_velocity = tuple(b[:2]), float(b[2]), tuple(v[:2]), float(v[2])
+            self.delivered[i] = b[3] > 0.5
+            if self.delivered[i]: self.space.remove(body, *joints)
+        self._distances = np.array([self._box_distance(i) for i in range(m)])
+        g = goal[4 * n:4 * n + 4 * m].reshape(m, 4)
+        self.targets = {'agents': goal[:2 * n].reshape(n, 2), 'boxes': g[:, :2], 'delivered': np.ones(m, bool) if rec['ended'] else g[:, 3] > 0.5}
+        return self.gate and bool(rest[2] > 0.5)
+
+    def _at_targets(self) -> bool:
+        "Whether the recorded goal is reached: each box delivered, or where it was at the goal step (`goal_success='all'`: the agents too)."
+        near = lambda p, q: np.linalg.norm(p - q, axis=1) <= self.goal_tolerance
+        t = self.targets
+        boxes = bool((self.delivered | (near(self.box_pos, t['boxes']) & ~t['delivered'])).all())
+        return boxes and (self.goal_success == 'boxes' or bool(near(self.agent_pos, t['agents']).all()))
+
+    def _rng_of_round(self) -> np.random.Generator:
+        "The generator of the current round (after the first): it depends only on the seed and the round."
+        return np.random.default_rng([self._seed, self.num_agents, 2, self.round])
 
     def _door_graph(self, goal, goal_room):
         "Shortest distances from every door to `goal` (in `goal_room`), moving through doorways."
@@ -432,13 +503,14 @@ class TransportEnv(MultiAgentEnv):
         seed = int(np.random.SeedSequence().entropy % 2**32) if seed is None else seed
         self._gen_layout(np.random.default_rng(seed))                        # the layout depends only on the seed
         pos = self._spawn_agents(np.random.default_rng([seed, self.num_agents]))
-        self._round_rng = np.random.default_rng([seed, self.num_agents, 2])   # draws the later rounds
+        self._seed, self.targets, self._first_zone = seed, None, self.zone
         self._build_space(pos)
         self.step_count = self.round = 0
         self._static_map()
         self._update_gate()
+        if options and options.get('dataset_state') is not None: self._restore(options['dataset_state'])
         self._intent = None
-        info = {'delivered': 0, 'success': False, 'round': 0, **({'gate_open': self.gate_open} if self.gate else {})}
+        info = {'delivered': int(self.delivered.sum()), 'success': False, 'round': 0, **({'gate_open': self.gate_open} if self.gate else {})}
         return self._observations(), {a: {**info, **self._intent_info(a)} for a in range(self.num_agents)}
 
     def record_intent(self, intent: dict):
@@ -478,7 +550,7 @@ class TransportEnv(MultiAgentEnv):
                 self.delivered[i] = True; reward += 1.0
                 self.space.remove(body, shape, slide, turn)               # delivered: it leaves the map
         agents, delivered = range(self.num_agents), int(self.delivered.sum())
-        success, trunc = self._round_over(bool(self.delivered.all()))
+        success, trunc = self._round_over(bool(self.delivered.all()) if self.targets is None else self._at_targets())
         info = {'delivered': delivered, 'success': success, 'round': self.round}
         if self.gate: self._update_gate(); info['gate_open'] = self.gate_open
         infos = {a: {**info, **self._intent_info(a)} for a in agents}         # the intent behind this step's actions

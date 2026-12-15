@@ -73,7 +73,7 @@ class GateNavEnv(TransportEnv):
             self.gate_side = 1.0 if np.dot(self.room_centre(a) - c, n) > 0 else -1.0   # side 0's
             self._switches = [self._place_switch(rng, rooms) for rooms in (self.near_rooms - {a}, set(range(self.num_rooms)) - self.near_rooms - {b})]
             if all(s is not None for s in self._switches): return
-        raise RuntimeError('no layout with a gate found')
+        raise RuntimeError(f'no layout with a gate found: with rooms={self.rooms} and extra_doors={self.extra_doors} there may be no doorway that is the only way')
 
     def _place_switch(self, rng, rooms):
         "A place for a switch in one of `rooms`: off the doorways, and off the way from one to another (None: there is none)."
@@ -103,16 +103,19 @@ class GateNavEnv(TransportEnv):
         return np.array(goals)
 
     # --- distractors -----------------------------------------------------------------------------------------
-    def _jump(self, i):
+    def _jump(self, i, rng):
         "Put distractor `i` somewhere at random, with a random heading."
-        self._dots[i] = self._random_point(self._dot_rng, int(self._dot_rng.integers(self.num_rooms)), self.agent_radius)
-        self._headings[i] = self._dot_rng.uniform(-np.pi, np.pi)
+        self._dots[i] = self._random_point(rng, int(rng.integers(self.num_rooms)), self.agent_radius)
+        self._headings[i] = rng.uniform(-np.pi, np.pi)
 
     def _move_distractors(self):
         "Each distractor moves at the agents' top speed along a smoothly turning heading, bounces off its room's walls, and now and then jumps."
+        if not self.num_distractors: return
+        self._dot_step += 1
+        rng = np.random.default_rng([self._seed, self.num_agents, 1, self._dot_step])   # by the step: the same from a recorded one
         for i in range(self.num_distractors):
-            if self._dot_rng.random() < 1 / self.distractor_jump: self._jump(i); continue
-            self._headings[i] += self._dot_rng.normal(0, 0.3)
+            if rng.random() < 1 / self.distractor_jump: self._jump(i, rng); continue
+            self._headings[i] += rng.normal(0, 0.3)
             r, c = divmod(self.room_at(self._dots[i]), self.rooms[1])
             lo = np.array([c, r]) * self.room_size + self.wall / 2 + self.agent_radius
             hi = lo + self.room_size - self.wall - 2 * self.agent_radius
@@ -125,20 +128,38 @@ class GateNavEnv(TransportEnv):
     # --- state -----------------------------------------------------------------------------------------------
     @property
     def state_space(self) -> spaces.Space:
-        return spaces.Box(-np.inf, np.inf, (6 * self.num_agents + 5 + 2 * self.num_distractors,), np.float32)
+        return spaces.Box(-np.inf, np.inf, (6 * self.num_agents + 5 + 3 * self.num_distractors,), np.float32)
 
     def state(self) -> np.ndarray:
-        "Agents' positions, velocities and goals, whether the gate is open, the two switches' centres, the distractors' positions."
+        "Agents' positions, velocities and goals, whether the gate is open, the two switches' centres, the distractors' positions and headings."
         return np.concatenate([self.agent_pos.ravel(), self.agent_vel.ravel(), self.goals.ravel(), [float(self.gate_open)],
-                               *self.switches, self._dots.ravel()]).astype(np.float32)
+                               *self.switches, self._dots.ravel(), self._headings]).astype(np.float32)
 
     def at_goal(self) -> np.ndarray:
         "Which agents are at their goals."
-        return np.linalg.norm(self.agent_pos - self.goals, axis=1) <= self.goal_radius
+        return np.linalg.norm(self.agent_pos - self.aims, axis=1) <= self.goal_radius
+
+    @property
+    def aims(self) -> np.ndarray:
+        "Where the agents have to be: their goals; from a recorded step, where they were at the recorded goal step."
+        return self.goals if self.targets is None else self.targets
+
+    def _restore_task(self, state, goal, rec) -> bool:
+        "The goals and distractors from the recorded state, the agents' places at the goal step; returns whether the gate was open."
+        n, k = self.num_agents, self.num_distractors
+        rest = state[6 * n:]
+        if not np.allclose(rest[1:5], np.ravel(self.switches), atol=1e-4) or (rec['round'] == 0 and not np.allclose(state[4 * n:6 * n], self.goals.ravel(), atol=1e-4)):
+            raise ValueError('the recorded layout is not the one this seed gives: other settings?')
+        self.goals, self.targets = state[4 * n:6 * n].reshape(n, 2).copy(), goal[:2 * n].reshape(n, 2).copy()
+        self.crosses = np.array([self.side(p) != self.side(g) for p, g in zip(self.agent_pos, self.aims)])
+        self._dots, self._headings, self._dot_step = rest[5:5 + 2 * k].reshape(k, 2).copy(), rest[5 + 2 * k:].copy(), rec['step']
+        return bool(rest[0] > 0.5)
+
+    def _at_targets(self) -> bool: return bool(self.at_goal().all())
 
     def _goal_distances(self) -> np.ndarray:
         "Each agent's way to its goal through the doorways, the gate counted as open."
-        return np.array([self.route(p, g)[0] for p, g in zip(self.agent_pos, self.goals)])
+        return np.array([self.route(p, g)[0] for p, g in zip(self.agent_pos, self.aims)])
 
     def _discs(self, eye=None, alone=False) -> list:
         "An agent's image shows its own goal only, the whole map every goal; then the distractors."
@@ -149,14 +170,14 @@ class GateNavEnv(TransportEnv):
         "What each agent sees at its goal, alone: no other agent, no distractor, the gate shut."
         out = []
         for a, body in enumerate(self.agent_bodies):
-            start, body.position = tuple(body.position), tuple(self.goals[a])
+            start, body.position = tuple(body.position), tuple(self.aims[a])
             out.append(self._view(a, alone=True)); body.position = start
         return out
 
     # --- gym API ---------------------------------------------------------------------------------------------
     def _next_round(self) -> bool:
         "New goals, for agents that stand where they are."
-        self._new_goals(self._round_rng, self.agent_pos)
+        self._new_goals(self._rng_of_round(), self.agent_pos)
         return True
 
     def _new_goals(self, rng, starts):
@@ -166,7 +187,7 @@ class GateNavEnv(TransportEnv):
 
     def _infos(self, there) -> dict:
         return {a: {'success': False, 'round': self.round, 'arrived': int(there.sum()), 'at_goal': bool(there[a]), 'gate_open': self.gate_open,
-                    'goal': self._goal_images_[a], 'goal_position': self.goals[a].astype(np.float32), **self._intent_info(a)}
+                    'goal': self._goal_images_[a], 'goal_position': self.aims[a].astype(np.float32), **self._intent_info(a)}
                 for a in range(self.num_agents)}
 
     def reset(self, seed: int | None = None, options: dict | None = None):
@@ -175,15 +196,18 @@ class GateNavEnv(TransportEnv):
         self._gen_layout(np.random.default_rng(seed))                        # the layout depends only on the seed
         rng = np.random.default_rng([seed, self.num_agents])
         starts = self._spawn_agents(rng, range(self.num_rooms))               # on either side of the gate
-        self._round_rng = np.random.default_rng([seed, self.num_agents, 2])   # draws the later rounds
-        self._dot_rng = np.random.default_rng([seed, self.num_agents, 1])     # its own: the distractors change nothing else
+        self._seed, self.targets = seed, None
+        dot_rng, self._dot_step = np.random.default_rng([seed, self.num_agents, 1, 0]), 0   # their own: the distractors change nothing else
         self._dots, self._headings = np.zeros((self.num_distractors, 2)), np.zeros(self.num_distractors)
-        for i in range(self.num_distractors): self._jump(i)
+        for i in range(self.num_distractors): self._jump(i, dot_rng)
         self._build_space(starts)
         self.step_count, self.round, self._intent = 0, 0, None
         self._static_map()
         self._new_goals(rng, starts)
         self._update_gate()
+        if options and options.get('dataset_state') is not None:
+            self._restore(options['dataset_state'])
+            self._goal_images_, self._distances = self._goal_images(), self._goal_distances()
         return self._observations(), self._infos(self.at_goal())
 
     def step(self, actions: dict[AgentID, Any]):

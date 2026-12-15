@@ -27,7 +27,7 @@ class GateNavExpert(TransportExpert):
 
     def _choose(self, env, state):
         "Who holds the gate first, and who relieves them (None: nobody has to): the quickest choice, counting distances walked."
-        pos, goals, sides = env.agent_pos, env.goals, [env.side(p) for p in env.agent_pos]
+        pos, goals, sides = env.agent_pos, env.aims, [env.side(p) for p in env.agent_pos]
         _, _, gate, _ = env.doors[env.gate_door]
         walk = lambda p, q: env.route(p, q)[0]
         agents = range(env.num_agents)
@@ -62,7 +62,7 @@ class GateNavExpert(TransportExpert):
         for a, p in enumerate(env.agent_pos):
             hold = (a == f and not through[others].all()) or (a == r and through[a] and not through[f])
             if hold: role, slot = 'switch', env.switches[env.side(p)]
-            else: role, slot = ('goal' if through[a] else 'cross'), env.goals[a]
+            else: role, slot = ('goal' if through[a] else 'cross'), env.aims[a]
             out[a] = {'role': role, 'box': -1, 'slot': np.array(slot, float)}
         _, _, c, n = env.doors[env.gate_door]
         for s in (0, 1):                                                      # at the shut gate, on each side: a queue

@@ -2,6 +2,10 @@
 
     python tests/test_transport.py
 """
+import os
+import tempfile
+
+import h5py
 import numpy as np
 
 from stable_marl.envs import make, list_envs
@@ -303,13 +307,13 @@ def test_jammed_box():
     try:
         for TransportExpert.PATIENCE in (patience, 10 ** 9):                     # with and without the recovery
             n = 0
-            for seed in (6, 16, 19):                                              # layouts where it jams in a later round
+            for seed in (3, 33, 36):                                              # layouts where it jams in a later round
                 env = make('TransportGate-3x3-v0', smooth=1, image_size=16, rounds=None, max_steps=1000); env.reset(seed=seed); pol = TransportExpert(seed=seed)
                 for _ in range(1000): _, _, _, _, info = env.step(dict(enumerate(pol.act(env))))
                 n += info[0]['round']
             done[TransportExpert.PATIENCE] = n
     finally: TransportExpert.PATIENCE = patience
-    assert done[patience] >= done[10 ** 9] + 4, done
+    assert done[patience] >= done[10 ** 9] + 10, done
     print(f'  jammed box: {done[patience]} deliveries in 3 x 1000 steps with the recovery, {done[10 ** 9]} without')
 
 
@@ -333,6 +337,93 @@ def test_expert():
     print(f'  expert: delivered in {sum(done)} of 20 layouts (2 agents, one box for 2); noisy and random run')
 
 
+def check_restore(name, expert, start, offset, changes, in_round=0, **kw):
+    """Evaluation from a recorded step (also used by test_gatenav): the environment really is at that step (the state and the images,
+    to the pixel), follows the recording under the recorded actions, and is done at the recorded goal. Settings that differ raise."""
+    from stable_marl.data import load_dataset
+    from stable_marl.world.world import World
+    kw = {'smooth': 1, 'image_size': 64, **kw}
+    path = os.path.join(tempfile.mkdtemp(), 'ds.h5'); w = World(name, num_envs=2, **kw); w.set_policy(expert(seed=0))
+    w.collect(path, episodes=4, seed=10, progress=False); data = load_dataset(path)
+    with h5py.File(path) as f: rec = {k: f[k][:] for k in ('state', 'pixels', 'action', 'position', 'round', 'terminated', 'ep_offset', 'ep_len')}
+
+    class Replay:                                                             # the recorded actions, and a look at the real environments
+        def set_env(self, env): self.env = env
+        def get_action(self, infos):
+            envs = [e.unwrapped for e in self.env.envs]
+            if not self.seen: self.first = [(e.state(), np.stack([e._view(a) for a in range(e.num_agents)])) for e in envs]
+            self.seen.append([e.agent_pos.copy() for e in envs])
+            return np.stack([rec['action'][r + len(self.seen) - 1] for r in self.rows])
+    worst = 0.
+    for episodes in ([0, 1], [2, 3]):
+        starts, rows = [], []
+        for e in episodes:                                                    # `start` steps into the round, earlier if it is short
+            first, n = int(rec['ep_offset'][e]), int(rec['ep_len'][e])
+            steps = np.flatnonzero((rec['round'][first:first + n].reshape(n, -1)[:, 0] == in_round) | rec['terminated'][first:first + n].reshape(n, -1)[:, 0])
+            starts.append(min(int(steps[0]) + start, int(steps[-1]) - offset)); rows.append(first + starts[-1]); assert starts[-1] >= steps[0], 'choose other steps'
+        pol = Replay(); pol.seen, pol.rows = [], rows; w = World(name, num_envs=2, **kw); w.set_policy(pol)
+        out = w.evaluate(dataset=data, episodes_idx=episodes, start_steps=starts, goal_offset=offset, eval_budget=offset)
+        for i, r in enumerate(rows):
+            assert np.allclose(pol.first[i][0], rec['state'][r].reshape(-1, pol.first[i][0].size)[0], atol=1e-5), (name, episodes[i])
+            assert np.array_equal(pol.first[i][1], rec['pixels'][r]), (name, episodes[i])
+            n = int(out['episode_lengths'][i]); worst = max(worst, max(np.abs(pol.seen[t][i] - rec['position'][r + t]).max() for t in range(n)))
+        assert out['episode_successes'].all() and (out['episode_lengths'] > 1).all(), (name, out['episode_lengths'])
+    assert worst < 0.1, worst                                                 # the contacts start afresh: close, not exact
+    for other in changes:
+        try: w = World(name, num_envs=1, **{**kw, **other}); w.set_policy(expert(seed=0)); w.evaluate(dataset=data, episodes_idx=[0], start_steps=[1], goal_offset=offset, eval_budget=2)
+        except ValueError as e: assert 'other settings' in str(e), e
+        else: raise AssertionError(f'{other}: restored in other settings')
+    return worst
+
+
+def check_restore_errors(env, row):
+    "What cannot be restored raises: no seed, another round, a goal that is already reached."
+    goal = {'goal_state': row['state'], 'goal_round': np.array([0]), 'goal_terminated': np.array([False])}
+    for init, end in (({**row, 'seed': np.array([-1])}, goal), (row, {**goal, 'goal_round': np.array([1])}), (row, goal)):
+        try: env.reset(seed=int(row['seed'][0]), options=env.reset_options_from_dataset(init, end))
+        except ValueError: continue
+        raise AssertionError('restored without an error')
+
+
+def test_recorded_step():
+    worst = max(check_restore('TransportGate-3x3-v0', TransportExpert, 60, 30, ({'gate': False}, {'rooms': (2, 2)}, {'extra_doors': 1})),
+                check_restore('TransportGate-3x3-v0', TransportExpert, 60, 30, (), in_round=1, rounds=None, max_steps=500),
+                check_restore('TransportGate-3x3-3Agents-v0', TransportExpert, 60, 40, ()))
+    env = make('TransportGate-3x3-v0', smooth=1); env.reset(seed=0)
+    check_restore_errors(env, {'state': env.state(), 'seed': np.array([0]), 'round': np.array([0]), 'terminated': np.array([False])})
+    print(f'  recorded step: evaluation starts there (state and images equal), the recorded actions stay within {worst:.3f} of the recording')
+
+
+def test_expert_hard():
+    "Layouts where the expert got stuck: a pusher shut out by the gate; a box drifting into a corner; a slow rescue."
+    steps = []
+    for name, seed in (('TransportGate-2x2-v0', 1144), ('TransportGate-3x3-v0', 1024), ('TransportGate-3x3-v0', 1151)):
+        env = make(name, smooth=1, image_size=16); env.reset(seed=seed); pol = TransportExpert(seed=seed)
+        for t in range(env.max_steps):
+            _, _, term, trunc, _ = env.step(dict(enumerate(pol.act(env))))
+            if term[0] or trunc[0]: break
+        assert term[0], (name, seed); steps.append(t + 1)
+    print(f'  hard layouts: delivered in 3 of 3 (in {steps} steps)')
+
+
+def test_extra_doors():
+    for n in (1, 2, 3):
+        env = make('TransportGate-3x3-v0', extra_doors=n, smooth=1, image_size=16)
+        for seed in range(200):
+            env.reset(seed=seed)
+            assert len(env.doors) == env.num_rooms - 1 + n and env.box_rooms == env.near_rooms and env.zone_room not in env.near_rooms
+            assert env.room_at(env.box_pos[0]) in env.near_rooms and all(env.room_at(p) in env.near_rooms for p in env.agent_pos)
+    print('  extra doors: a gate fits in 600 of 600 layouts with 1, 2 and 3 extra doorways')
+
+
+def test_pymunk_version():
+    "The physics is only tested with one pymunk: the pin, and the one installed, are the same."
+    import pymunk, re
+    pins = re.findall(r"'pymunk([^']*)'", open(os.path.join(os.path.dirname(__file__), '..', 'pyproject.toml')).read())
+    assert pins and set(pins) == {f'=={pymunk.version}'}, (pins, pymunk.version)
+    print(f'  pymunk: {pymunk.version}, as pinned')
+
+
 if __name__ == '__main__':
     test_registered()
     test_layouts()
@@ -349,4 +440,8 @@ if __name__ == '__main__':
     test_jammed_box()
     test_bad_actions()
     test_pool_and_intent()
+    test_recorded_step()
+    test_expert_hard()
+    test_extra_doors()
+    test_pymunk_version()
     print('All transport tests passed.')
