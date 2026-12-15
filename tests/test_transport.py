@@ -9,7 +9,8 @@ from stable_marl.envs.transport import TransportEnv, TransportExpert
 
 
 def test_registered():
-    assert {'Transport-2x2-v0', 'Transport-3x3-v0', 'TransportGate-2x2-v0', 'TransportGate-3x3-v0'} <= set(list_envs())
+    assert {'Transport-2x2-v0', 'Transport-3x3-v0', 'TransportGate-2x2-v0', 'TransportGate-3x3-v0',
+            'TransportGate-3x3-3Agents-v0'} <= set(list_envs())
     env = make('Transport-2x2-v0')
     obs, info = env.reset(seed=0)
     assert env.num_agents == 2 and len(env.box_needs) == 1
@@ -172,6 +173,37 @@ def test_gate():
     assert waited > 0 and late >= 10, (waited, late)
 
 
+def test_three_agents():
+    "Two push, one holds the switch: the expert delivers, and with any one of the three standing still nobody does."
+    env = make('TransportGate-3x3-3Agents-v0', smooth=1)
+    assert env.num_agents == 3 and env.box_needs == (2,) and env.gate and env.max_steps == 500
+
+    def play(seed, still=None):
+        "One episode, with the agent in the role `still` (a pusher, 0 or 1, or 'holder') never moving."
+        env.reset(seed=seed); pol = TransportExpert(seed=seed)
+        roles = {a: r['role'] for a, r in pol.intent(env).items()}
+        push = [a for a, r in roles.items() if r == 'push']
+        assert len(push) == 2, roles                                           # the third one holds the switch
+        idle = None if still is None else (set(range(3)) - set(push)).pop() if still == 'holder' else push[still]
+        opened = False
+        for t in range(env.max_steps):
+            act = dict(enumerate(pol.act(env)))
+            if idle is not None: act[idle] = np.zeros(2)
+            _, _, term, trunc, info = env.step(act)
+            opened |= bool(env.gate_open)
+            if term[0] or trunc[0]: break
+        return info[0]['success'], t + 1, opened
+
+    res = [play(seed) for seed in range(20)]
+    assert sum(r[0] for r in res) >= 18, res
+    for seed in range(3):
+        for still in (0, 1, 'holder'):
+            success, _, opened = play(seed, still)
+            assert not success, (seed, still)
+            assert still != 'holder' or not opened, seed                         # nobody else opens the gate
+    print(f"  three agents: the expert delivers in {sum(r[0] for r in res)} of 20 layouts, median {np.median([r[1] for r in res]):.0f} steps; never with one of them standing still")
+
+
 def test_bad_actions():
     env = TransportEnv(boxes=(1,), gate=True); env.reset(seed=0); before = env.agent_pos.copy()
     env.step({0: np.array([np.nan, 0.5]), 1: np.array([np.inf, -np.inf])})          # taken as no move
@@ -245,6 +277,7 @@ if __name__ == '__main__':
     test_door_positions()
     test_expert()
     test_gate()
+    test_three_agents()
     test_bad_actions()
     test_pool_and_intent()
     print('All transport tests passed.')
