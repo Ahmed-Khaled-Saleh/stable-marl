@@ -89,7 +89,7 @@ class TransportEnv(MultiAgentEnv):
         self.dt, self.substeps, self.max_steps = dt, substeps, max_steps
         self.gate, self.switch_size = gate, switch_size
         assert rounds is None or rounds >= 1
-        assert floors in ('plain', 'rooms') and (floors == 'plain' or rooms[0] * rooms[1] <= len(ROOM_COLOURS))
+        assert floors in ('plain', 'rooms') and (floors == 'plain' or rooms[0] * rooms[1] <= len(ROOM_COLOURS)), f"floors must be 'plain' or, up to {len(ROOM_COLOURS)} rooms, 'rooms'"
         self.rounds, self.floors = rounds, floors
         self.width, self.height = self.rooms[1] * room_size, self.rooms[0] * room_size
         self.ppu = image_size / view                                          # pixels per world unit

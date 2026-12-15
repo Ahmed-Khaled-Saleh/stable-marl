@@ -286,6 +286,7 @@ def test_floors():
     rooms, others = np.array(ROOM_COLOURS, float), np.array([*AGENT_COLOURS, *BOX_COLOURS.values(), WALL, HIDDEN, ZONE, GATE, SWITCH, SWITCH_ON], float)
     d = np.linalg.norm(rooms[:, None] - np.r_[rooms, others][None], axis=2); d[range(9), range(9)] = 999
     assert len(rooms) == 9 and d.min() > 40, d.min()
+    for name in list_envs('transport'): assert make(name).floors == 'rooms', name   # on in every registered environment
     plain, env = (make('TransportGate-3x3-v0', smooth=1, floors=f) for f in ('plain', 'rooms')); o, _ = plain.reset(seed=0); q, _ = env.reset(seed=0)
     assert np.array_equal(plain.state(), env.state())
     for a in range(2):

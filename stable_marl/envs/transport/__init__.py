@@ -21,10 +21,10 @@ def _make_transport(**kwargs):
     return TransportEnv(**kwargs)
 
 
-register('Transport-2x2-v0', _make_transport, {'rooms': (2, 2), 'max_steps': 300}, family='transport')
-register('Transport-3x3-v0', _make_transport, {'rooms': (3, 3), 'max_steps': 500}, family='transport')
-register('TransportGate-2x2-v0', _make_transport, {'rooms': (2, 2), 'boxes': (1,), 'gate': True, 'max_steps': 300}, family='transport')
-register('TransportGate-3x3-v0', _make_transport, {'rooms': (3, 3), 'boxes': (1,), 'gate': True, 'max_steps': 500}, family='transport')
-register('TransportGate-3x3-3Agents-v0', _make_transport, {'rooms': (3, 3), 'agents': 3, 'boxes': (2,), 'gate': True, 'max_steps': 500}, family='transport')
+register('Transport-2x2-v0', _make_transport, {'rooms': (2, 2), 'floors': 'rooms', 'max_steps': 300}, family='transport')
+register('Transport-3x3-v0', _make_transport, {'rooms': (3, 3), 'floors': 'rooms', 'max_steps': 500}, family='transport')
+register('TransportGate-2x2-v0', _make_transport, {'rooms': (2, 2), 'floors': 'rooms', 'boxes': (1,), 'gate': True, 'max_steps': 300}, family='transport')
+register('TransportGate-3x3-v0', _make_transport, {'rooms': (3, 3), 'floors': 'rooms', 'boxes': (1,), 'gate': True, 'max_steps': 500}, family='transport')
+register('TransportGate-3x3-3Agents-v0', _make_transport, {'rooms': (3, 3), 'floors': 'rooms', 'agents': 3, 'boxes': (2,), 'gate': True, 'max_steps': 500}, family='transport')
 
 _all_ = ['TransportEnv', 'TransportExpert']
