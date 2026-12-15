@@ -12,7 +12,7 @@ import numpy as np
 from ...policy import ExpertPolicy
 
 # %% auto #0
-__all__ = ['RoboFactoryExpert']
+__all__ = ['EARLY_PLANS', 'RoboFactoryExpert']
 
 # %% ../../../nbs/envs/robofactory/01_expert.ipynb #7db7ec51
 class _Recorder:
@@ -43,14 +43,62 @@ class _Recorder:
         return getattr(self.env, name)
 
 
+def _take_photo_early(env, seed=None, hover: float = 0.15, lift: float = 0.15):
+    """
+    `TakePhoto`'s plan with the button arm moving from the start: to `hover` above where the button
+    will be once arms 0 and 1 have raised the photo camera by `lift`, then down when it is there.
+    """
+    from stable_marl.envs.robofactory.upstream.planner.motionplanner import PandaArmMotionPlanningSolver
+    env.reset(seed=seed)
+    base = env.unwrapped
+    planner = PandaArmMotionPlanningSolver(env, vis=False, base_pose=[a.robot.pose for a in base.agent.agents],
+                                           visualize_target_grasp_pose=False, print_env_info=False, is_multi_agent=True)
+
+    def grasp(name, point=0):
+        return planner.get_grasp_pose_w_labeled_direction(actor=getattr(base, name), actor_data=base.annotation_data[name], id=point)
+
+    def move(poses: dict):
+        res = planner.move_to_pose_with_screw(list(poses.values()), move_id=list(poses))
+        if isinstance(res, int):
+            raise RuntimeError('no screw motion found')
+        return res
+
+    left, right, meat, button = grasp('camera', 1), grasp('camera', 0), grasp('meat'), grasp('camera', 2)
+    meat[2] += 0.1
+    button[2] += lift + hover
+    move({0: left, 1: right, 2: meat, 3: button})
+    meat[2] -= 0.1
+    move({2: meat})
+    planner.close_gripper(close_id=[2, 3])
+    left[2] += lift
+    right[2] += lift
+    arm = base.agent.agents[2].robot.pose.p[0]
+    meat[0], meat[1], meat[2] = arm[0] - 0.7, arm[1], meat[2] + 0.25        # in front of the photo camera, as in RoboFactory's plan
+    move({0: left, 1: right, 2: meat})
+    button = grasp('camera', 2)                                             # where the arms really hold it
+    move({3: button})
+    button[2] -= 0.03
+    return move({3: button})
+
+
+EARLY_PLANS = {'TakePhoto': _take_photo_early}   # tasks with a plan in which an arm moves before its turn
+
+
 class RoboFactoryExpert(ExpertPolicy):
     """
     RoboFactory's motion-planning solution of the task, as a policy of a `World` of
     `RoboFactoryEnv` (see above; needs numpy < 2). `plan_failed[i]` / `plan_success[i]`: whether
     planning failed / whether the plan solved the task in the private copy, for env `i`'s current episode.
     """
-    def __init__(self, **kwargs):
+    def __init__(
+        self,
+        early: float = 0., # Share of episodes in which an arm moves before its turn (`EARLY_PLANS`: `TakePhoto` only)
+        **kwargs
+    ):
         super().__init__(**kwargs)
+        if not 0 <= early <= 1:
+            raise ValueError(f'early is a share of episodes, in [0, 1], not {early}')
+        self.early = early
         self._plans: dict[int, dict] = {}
         self._planning_envs: dict[tuple, object] = {}
 
@@ -66,24 +114,29 @@ class RoboFactoryExpert(ExpertPolicy):
 
     def plan(self, env) -> dict:
         """
-        Plan the current episode of `env` (a `RoboFactoryEnv`): `actions` (T, num_agents, 8), `failed`, `success`.
+        Plan the current episode of `env` (a `RoboFactoryEnv`): `actions` (T, num_agents, 8), `failed`, `success`,
+        `early` (whether it is the early plan, see `early`).
         """
+        if self.early and env.task not in EARLY_PLANS:
+            raise ValueError(f"no early plan for {env.task!r}: only for {list(EARLY_PLANS)}")
         if np.lib.NumpyVersion(np.__version__) >= '2.0.0':
             raise RuntimeError("RoboFactory's motion planner (mplib 0.1.1) crashes with numpy 2: "
                                "collect expert data in an environment with numpy<2")
         import contextlib, io, torch
         from stable_marl.envs.robofactory.upstream.planner.run import MP_SOLUTIONS
+        early = bool(np.random.default_rng(env._seed).random() < self.early)      # the seed decides: the same episode, the same plan
+        solve = EARLY_PLANS[env.task] if early else MP_SOLUTIONS[f'{env.task}-rf']
         base = self._planning_env(env)
         rec = _Recorder(base, torch.as_tensor(env.state())[None], env.agent_names)
         with contextlib.redirect_stdout(io.StringIO()):
             try:
-                res = MP_SOLUTIONS[f'{env.task}-rf'](rec, seed=env._seed)
+                res = solve(rec, seed=env._seed)
             except Exception:                 # planning errors (no IK solution, collisions) count as failures
                 res = -1
         failed = isinstance(res, int) and res == -1
         success = not failed and bool(np.asarray(res[-1]['success']).reshape(-1)[0])
         actions = np.stack(rec.actions) if rec.actions else np.zeros((0, env.num_agents, 8), np.float32)
-        return {'actions': actions, 'failed': failed, 'success': success}
+        return {'actions': actions, 'failed': failed, 'success': success, 'early': early}
 
     def act(self, env) -> np.ndarray:
         plan = self._plans.get(id(env))

@@ -17,7 +17,7 @@ from ..base import MultiAgentEnv
 from ...types import AgentID
 
 # %% auto #0
-__all__ = ['TASKS', 'SCENES', 'ASSET_REPO', 'asset_dir', 'download_assets', 'RoboFactoryEnv']
+__all__ = ['TASKS', 'SCENES', 'CAMERAS', 'WRIST_TILT', 'ASSET_REPO', 'asset_dir', 'download_assets', 'RoboFactoryEnv']
 
 # %% ../../../nbs/envs/robofactory/00_env.ipynb #7dce1055
 TASKS = {   # task: (RoboFactory config file, number of arms)
@@ -31,6 +31,8 @@ TASKS = {   # task: (RoboFactory config file, number of arms)
     'LongPipelineDelivery': ('long_pipeline_delivery', 4),
 }
 SCENES = ('table', 'robocasa')
+CAMERAS = ('scene', 'wrist')
+WRIST_TILT = {('TakePhoto', 2): 20.}   # (task, arm): degrees the wrist camera is turned sideways, to see the arm's object from the start
 ASSET_REPO = 'sparklexfantasy/RoboFactory_asset'   # RoboFactory's 3D assets (Hugging Face dataset)
 
 
@@ -61,6 +63,29 @@ def _numpy(x) -> np.ndarray:
     return (x.detach().cpu().numpy() if hasattr(x, 'detach') else np.asarray(x))[0]
 
 
+def _use_wrist_cameras(env, task: str, fov: float):
+    "Moves each arm's camera of `env` (a ManiSkill env of `task`) from the scene to its hand, looking along the fingers."
+    import sapien
+    cls = type(env)
+
+    class WristCameras(cls):
+        @property
+        def _default_sensor_configs(self):
+            configs = super()._default_sensor_configs
+            cams = {c.uid: c for c in configs}
+            for a, agent in enumerate(self.agent.agents):
+                half = np.deg2rad(WRIST_TILT.get((task, a), 0.)) / 2
+                cam = cams[f'head_camera_agent{a}']
+                cam.pose = (sapien.Pose(p=[0.07, 0., 0.02]) * sapien.Pose(q=[np.cos(half), np.sin(half), 0., 0.])
+                            * sapien.Pose(q=[0.5 ** 0.5, 0., -0.5 ** 0.5, 0.]))      # the camera's x axis on the hand's z
+                cam.mount, cam.fov, cam.near = agent.robot.links_map['panda_hand'], np.deg2rad(fov), 0.01
+            return configs
+
+    WristCameras.__name__, WristCameras.__qualname__ = cls.__name__, cls.__qualname__
+    env.__class__ = WristCameras                                # the tasks take no camera argument that can follow an arm
+    env.reset(seed=0, options=dict(reconfigure=True))           # builds the scene again, with these cameras
+
+
 class RoboFactoryEnv(MultiAgentEnv):
     "The RoboFactory `task` (one of `TASKS`) as a stable-marl env."
     def __init__(
@@ -73,12 +98,16 @@ class RoboFactoryEnv(MultiAgentEnv):
         render_size: tuple = (240, 320), # (height, width) of `render`, the global camera
         reward_mode: str = 'sparse', # ManiSkill's reward: 'sparse' (1 on success) or 'none'
         shader: str = 'default', # ManiSkill's shader of the cameras: 'minimal' (fastest), 'default', 'rt' (ray tracing)
-        render_mode: str | None = 'rgb_array'
+        render_mode: str | None = 'rgb_array',
+        cameras: str = 'scene', # The arms' cameras: 'scene' (RoboFactory's, beside the arm) or 'wrist' (on its hand)
+        wrist_fov: float = 90., # Vertical field of view of the wrist cameras, degrees
     ):
         if task not in TASKS:
             raise ValueError(f"unknown RoboFactory task {task!r}: one of {list(TASKS)}")
         if scene not in SCENES:
             raise ValueError(f"unknown scene {scene!r}: one of {SCENES}")
+        if cameras not in CAMERAS:
+            raise ValueError(f"unknown cameras {cameras!r}: one of {CAMERAS}")
         observations = tuple(observations)
         if not observations or set(observations) - {'pixels', 'vector'}:
             raise ValueError(f"observations: 'pixels' and / or 'vector', not {observations}")
@@ -87,19 +116,21 @@ class RoboFactoryEnv(MultiAgentEnv):
             download_assets()
         import gymnasium as gym
         from stable_marl.envs.robofactory import upstream
-        self.task, self.scene, self.observations = task, scene, observations
+        self.task, self.scene, self.observations, self.cameras = task, scene, observations, cameras
         self.num_agents = TASKS[task][1]
         self.render_mode = render_mode
         self.config = os.path.join(upstream.CONFIG_DIR, scene, f'{TASKS[task][0]}.yaml')
-        cameras = dict(shader_pack=shader)
+        sensors = dict(shader_pack=shader)
         if camera_size is not None:
-            cameras.update(height=int(camera_size[0]), width=int(camera_size[1]))
+            sensors.update(height=int(camera_size[0]), width=int(camera_size[1]))
         kwargs = dict(max_episode_steps=max_steps) if max_steps is not None else {}
         self._env = gym.make(f'{task}-rf', config=self.config, obs_mode='rgb' if 'pixels' in observations else 'state_dict',
                              control_mode='pd_joint_pos', reward_mode=reward_mode, render_mode='rgb_array',
-                             sim_backend='cpu', sensor_configs=cameras,
+                             sim_backend='cpu', sensor_configs=sensors,
                              human_render_camera_configs=dict(height=int(render_size[0]), width=int(render_size[1]),
                                                               shader_pack=shader), **kwargs)
+        if cameras == 'wrist':
+            _use_wrist_cameras(self._env.unwrapped, task, wrist_fov)
         self.max_steps = getattr(self._env, '_max_episode_steps', None)    # ManiSkill's TimeLimitWrapper
         self.agent_names = list(self._env.unwrapped.action_space.keys())      # 'panda-0', 'panda-1', ...
         self._obs = self._last_info = None
