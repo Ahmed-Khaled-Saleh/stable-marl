@@ -33,6 +33,124 @@ def _blocked(p, q, centre, angle, half):
         if t0 > t1: return False
     return True
 
+# %% ../../../nbs/envs/transport/01_expert.ipynb #44d17ef2
+class _Rescue:
+    "Gets a jammed box to the zone by straight pushes along x or y, planned on a grid: only pushes whose pushers' places are free of walls, and that the pushers can reach."
+    CELL, TURN = 0.04, 0.4                                                     # the grid's step; what changing direction costs (a distance)
+    SHIFTS = (0., 0.03, -0.03)                                                 # the pushers may stand this far off the box's middle, where a wall needs it
+    DIRS = np.array([[1, 0], [0, 1], [-1, 0], [0, -1]])
+
+    def __init__(self, env, i, k):
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import dijkstra
+        self.i, self.k, self.d, self.at, self.tried, g = i, k, None, None, np.zeros(4), self.CELL   # the box, its number of pushers, the current direction
+        nx, ny = int(round(env.width / g)), int(round(env.height / g))
+        self.X, self.Y = np.meshgrid((np.arange(nx) + 0.5) * g, (np.arange(ny) + 0.5) * g)
+        self.walls = [(np.minimum(a, b) - env.wall / 2, np.maximum(a, b) + env.wall / 2) for a, b in (map(np.array, w) for w in env._walls())]
+        others = [(env.box_pos[j] - env.box_size * 0.6, env.box_pos[j] + env.box_size * 0.6) for j in np.flatnonzero(~env.delivered) if j != i]
+        self.solid = self.walls + others
+        self.floor = self._free(self.X, self.Y, env.agent_radius + 0.004)     # where an agent fits
+        fits = self._free(self.X, self.Y, env.box_size / 2 + 0.005)           # where the box fits, square to the walls
+        self.shift = 0.
+        self.Q = np.full((4, ny, nx), np.inf)                                # as V, but pushing on (not turning first)
+        moves = []
+        n = nx * ny; idx = np.arange(n).reshape(ny, nx); src, dst, cost = [], [], []
+        for d, (dx, dy) in enumerate(self.DIRS):
+            ok = np.zeros_like(fits)
+            for shift in self.SHIFTS:
+                ok |= np.logical_and.reduce([self._free(p[..., 0], p[..., 1], env.agent_radius + 0.002) for p in self._slots(env, np.stack([self.X, self.Y], -1), d, shift)])
+            iy, ix = np.nonzero(ok); jy, jx = iy + dy, ix + dx
+            keep = (jx >= 0) & (jx < nx) & (jy >= 0) & (jy < ny); iy, ix, jy, jx = iy[keep], ix[keep], jy[keep], jx[keep]
+            keep = fits[jy, jx]
+            moves.append((iy[keep], ix[keep], jy[keep], jx[keep]))
+            src.append(idx[iy, ix][keep] + d * n); dst.append(idx[jy, jx][keep] + d * n); cost.append(np.full(keep.sum(), g))
+            for e in range(4):
+                if e != d: src.append(idx.ravel() + d * n); dst.append(idx.ravel() + e * n); cost.append(np.full(n, self.TURN))
+        zone = idx[(np.abs(self.X - env.zone[0]) < env.zone_size / 2 - env.box_size / 4) & (np.abs(self.Y - env.zone[1]) < env.zone_size / 2 - env.box_size / 4) & fits]
+        for d in range(4): src.append(zone + d * n); dst.append(np.full(len(zone), 4 * n)); cost.append(np.full(len(zone), 1e-6))
+        back = coo_matrix((np.concatenate(cost), (np.concatenate(dst), np.concatenate(src))), shape=(4 * n + 1,) * 2).tocsr()
+        self.V = dijkstra(back, indices=4 * n)[:-1].reshape(4, ny, nx)        # the cost left, from every place and direction
+        for d, (iy, ix, jy, jx) in enumerate(moves): self.Q[d, iy, ix] = g + self.V[d, jy, jx]
+
+    def _free(self, X, Y, r):
+        "Where a square of half side `r` touches nothing solid."
+        out = np.ones(np.shape(X), bool)
+        for lo, hi in self.solid: out &= (X <= lo[0] - r) | (X >= hi[0] + r) | (Y <= lo[1] - r) | (Y >= hi[1] + r)
+        return out
+
+    def _slots(self, env, b, d, shift=0.):
+        "The pushers' places behind a box at `b`, square to the walls, for direction `d`."
+        u = self.DIRS[d]; perp = np.array([-u[1], u[0]]); r = env.agent_radius
+        return [b - u * (env.box_size / 2 + r + 0.004) + perp * (o + shift) for o in (np.arange(self.k) - (self.k - 1) / 2) * (2 * r + 0.004)]
+
+    def _cell(self, p): return int(np.clip(p[1] / self.CELL, 0, self.X.shape[0] - 1)), int(np.clip(p[0] / self.CELL, 0, self.X.shape[1] - 1))
+
+    def _room_for(self, env):
+        "Where an agent can walk, with the box where it is."
+        c, s = math.cos(env.box_angle[self.i]), math.sin(env.box_angle[self.i]); dx, dy = self.X - env.box_pos[self.i][0], self.Y - env.box_pos[self.i][1]
+        e = env.box_size / 2 + env.agent_radius * 0.9
+        free = self.floor & ((np.abs(dx * c + dy * s) > e) | (np.abs(-dx * s + dy * c) > e))
+        if env.gate and not env.gate_open:
+            a, b = (np.array(q) for q in env._gate_segment()); e = env.wall / 2 + env.agent_radius
+            lo, hi = np.minimum(a, b) - e, np.maximum(a, b) + e
+            free = free & ((self.X < lo[0]) | (self.X > hi[0]) | (self.Y < lo[1]) | (self.Y > hi[1]))
+        return free
+
+    def _steps_to(self, free, goal, starts):
+        "Steps on the grid from every cell to `goal`, as far as needed for `starts` (cells); -1: not reached."
+        near = free & (np.hypot(self.X - goal[0], self.Y - goal[1]) < 1.5 * self.CELL)
+        steps, front, n = np.where(near, 0, -1), near, 0
+        while front.any() and not all(steps[c] >= 0 for c in starts):
+            n += 1; grown = front.copy()
+            grown[1:] |= front[:-1]; grown[:-1] |= front[1:]
+            if n % 2: grown[:, 1:] |= grown[:, :-1].copy(); grown[:, :-1] |= grown[:, 1:].copy()   # every other step: diagonals too
+            else: grown[:, 1:] |= front[:, :-1]; grown[:, :-1] |= front[:, 1:]
+            front = grown & free & (steps < 0); steps[front] = n
+        return steps
+
+    def _start(self, free, p):
+        "The free cell nearest to `p`."
+        d = np.where(free, np.hypot(self.X - p[0], self.Y - p[1]), np.inf); return np.unravel_index(int(d.argmin()), d.shape)
+
+    def avoid(self):
+        "The current direction does not work from here: try others, until the box has moved."
+        self.tried[self.d] += 1.0
+
+    def target(self, env, team) -> np.ndarray:
+        "Where to push the box next: in the best direction that the pushers can get behind, up to where the plan turns."
+        b = env.box_pos[self.i]; near = np.hypot(self.X - b[0], self.Y - b[1])
+        if self.at is None or np.linalg.norm(b - self.at) > 0.05: self.at, self.tried = b, np.zeros(4)
+        cost = np.where(near < 0.1, self.Q + near * 10, np.inf)               # from the cell it is in, or one beside it
+        at = [np.unravel_index(int(c.argmin()), c.shape) for c in cost]
+        value = np.array([cost[d][at[d]] + self.tried[d] + (self.TURN if d != self.d and self.d is not None else 0) for d in range(4)])
+        free = self._room_for(env); starts = [self._start(free, env.agent_pos[a]) for a in team]
+        best = int(np.argmin(value))
+        for d, shift in ((d, shift) for d in np.argsort(value) for shift in self.SHIFTS):
+            if not np.isfinite(value[d]): break
+            slots = self._slots(env, b, d, shift)
+            if all(self._free(*p, env.agent_radius * 0.8) and all(self._steps_to(free, p, starts)[c] >= 0 for c in starts) for p in slots): best, self.shift = int(d), shift; break
+        self.d = best; u, (y, x) = self.DIRS[best], at[best]
+        line = np.array([self.X[y, x], self.Y[y, x]])
+        for _ in range(6):                                                    # ahead as long as the plan goes straight on
+            y, x = y + u[1], x + u[0]
+            if not (0 <= y < self.X.shape[0] and 0 <= x < self.X.shape[1]) or not self.Q[best, y, x] < self.V[best, y, x] + 1e-9: break
+        y, x = np.clip(y, 0, self.X.shape[0] - 1), np.clip(x, 0, self.X.shape[1] - 1)
+        end = np.array([self.X[y, x], self.Y[y, x]])
+        out = np.where(u == 0, line, end)
+        return out if np.dot(out - b, u) > 0.01 else b + u * 0.01
+
+    def walk(self, env, a, goal) -> np.ndarray:
+        "Agent `a`'s next point on its way to `goal`, round the box and the walls."
+        p = env.agent_pos[a]
+        if np.linalg.norm(goal - p) < 0.06: return np.asarray(goal, float)
+        free = self._room_for(env); start = self._start(free, p); steps = self._steps_to(free, goal, [start])
+        if steps[start] < 0: return np.asarray(goal, float)
+        if steps[start] <= 1: return np.asarray(goal, float)
+        close = (steps >= 0) & (np.hypot(self.X - p[0], self.Y - p[1]) < 2.1 * self.CELL)
+        at = np.where(close, steps + np.hypot(self.X - goal[0], self.Y - goal[1]) * 0.1, np.inf)
+        j = np.unravel_index(int(at.argmin()), at.shape)
+        return np.array([self.X[j], self.Y[j]]) if np.isfinite(at[j]) else np.array([self.X[start], self.Y[start]])
+
 # %% ../../../nbs/envs/transport/01_expert.ipynb #27023b4a
 class TransportExpert(ExpertPolicy):
     "Teams of agents fetch the boxes: each box gets the agents it needs (nearest first), who meet behind it and push it home; with a gate, one agent holds its switch."
@@ -52,12 +170,15 @@ class TransportExpert(ExpertPolicy):
         self._episodes = weakref.WeakKeyDictionary()                         # per env: one policy can drive a pool of envs
 
     def _episode(self, env):
-        "This env's episode state, new when the env has been reset (a new physics space)."
+        "This env's episode state, new when the env has been reset (a new physics space) or has begun another round (the behaviour then stays)."
         state = self._episodes.get(env)
         if state is None or state['space'] is not env.space:
             names = list(self.weights); p = np.array([self.weights[n] for n in names], float)
             state = {'space': env.space, 'behaviour': names[int(self.rng.choice(len(names), p=p / p.sum()))],
-                     'teams': None, 'delivered': None, 'pushing': {}, 'crossing': {}, 'walk': np.zeros((env.num_agents, 2))}
+                     'walk': np.zeros((env.num_agents, 2)), 'round': None}
+        if state['round'] != env.round:
+            state = {k: state[k] for k in ('space', 'behaviour', 'walk')} | \
+                    {'round': env.round, 'teams': None, 'delivered': None, 'pushing': {}, 'crossing': {}, 'progress': {}, 'rescue': {}}
             self._episodes[env] = state
         return state
 
@@ -66,7 +187,7 @@ class TransportExpert(ExpertPolicy):
         free, teams = set(range(env.num_agents)), {}
         if env.gate:                                                          # the agent nearest the switch holds it
             if state.get('holder') is None:
-                state['holder'] = min(free, key=lambda a: env.route(env.agent_pos[a], env.switch)[0])
+                state['holder'] = min((a for a in free if env.room_at(env.agent_pos[a]) in env.near_rooms), key=lambda a: env.route(env.agent_pos[a], env.switch)[0])
             free.discard(state['holder'])
         for i in sorted(np.flatnonzero(~env.delivered), key=lambda i: -env.box_needs[i]):
             k = env.box_needs[i]
@@ -81,6 +202,7 @@ class TransportExpert(ExpertPolicy):
         if state['teams'] is None or (state['delivered'] != env.delivered).any(): self._assign(env, state)
         out = {a: {'role': 'none', 'box': -1} for a in range(env.num_agents)}
         for i, team in state['teams'].items():
+            self._watch(env, i, team, state)
             target, slots = self._plan(env, i, team)
             for a in team: out[a] = {'role': 'push', 'box': i, 'waypoint': target, 'slot': slots[a]}
         if env.gate and not self._released(env, state):
@@ -89,12 +211,41 @@ class TransportExpert(ExpertPolicy):
             else: out[h] = {'role': 'wait', 'box': -1, 'waypoint': env.agent_pos[h].copy(), 'slot': env.switch.copy()}
         return out
 
+    PATIENCE = 25                                                             # steps without progress before a box counts as jammed
+
+    def _watch(self, env, i, team, state):
+        "Notices a jammed box: for `PATIENCE` steps it has not moved and its pushers have not come closer. Then it is pushed by a `_Rescue` plan; if that does not move it either, in other directions."
+        b, t = env.box_pos[i], env.step_count
+        far = max(env.route(env.agent_pos[a], b)[0] for a in team)
+        pos, best, since = state['progress'].get(i, (b, math.inf, t))
+        waiting = state.get('waiting') == t - 1 or state.get('waiting') == t  # at the shut gate
+        if np.linalg.norm(b - pos) > 0.05 or waiting: pos, best, since = b, far, t
+        elif far < best - 0.05: best, since = far, t
+        if t - since > self.PATIENCE:
+            since, state['crossing'] = t, {k: v for k, v in state['crossing'].items() if k != i}
+            rescue = state['rescue'].get(i)
+            if rescue is None: state['rescue'][i] = _Rescue(env, i, len(team))
+            elif rescue.tried.sum() >= 4: del state['rescue'][i]              # nothing works: the usual way again
+            else: rescue.avoid()
+        state['progress'][i] = (pos, best, since)
+
+    def _rescue_target(self, env, i, team, state):
+        "Where a jammed box goes next (see `_Rescue`); at the shut gate: nowhere, until it opens."
+        b, target = env.box_pos[i], state['rescue'][i].target(env, team)
+        if env.gate and not env.gate_open:
+            _, _, c, n = env.doors[env.gate_door]; u = state['rescue'][i].DIRS[state['rescue'][i].d]
+            if np.dot(c - b, u) > 0 and abs(np.dot(u, n)) > 0.5 and abs(np.dot(c - b, u)) < env.box_size / 2 + env.wall + 0.03 and abs(np.dot(b - c, [-n[1], n[0]])) < env.door_width / 2:
+                state['at_gate'], state['waiting'] = True, env.step_count
+                return b + u * 1e-4
+        return target
+
     def _called(self, env, state) -> bool:
         "Whether the holder should set off for the switch: when the box would reach the gate about when it gets there (then it stays so)."
         if state.get('called'): return True
         a, b, c, _ = env.doors[env.gate_door]
-        box = env.route(env.box_pos[0], c, a if a in env.near_rooms else b)[0]
         team = [m for t in state['teams'].values() for m in t]
+        if any(env.room_at(env.agent_pos[m]) not in env.box_rooms for m in team): state['called'] = True; return True   # a pusher beyond the gate
+        box = env.route(env.box_pos[0], c, a if a in env.box_rooms else b)[0]
         if team and not state['pushing'].get(0):                                # its pushers still have to get to it
             box += max(env.route(env.agent_pos[m], env.box_pos[0])[0] for m in team)
         walk = env.route(env.agent_pos[state['holder']], env.switch)[0]
@@ -107,7 +258,8 @@ class TransportExpert(ExpertPolicy):
         "Whether the switch can be let go: the box and its team are through the gate (then it stays so)."
         if state.get('released'): return True
         _, _, c, n = env.doors[env.gate_door]
-        past = lambda p, m: env.room_at(p) not in env.near_rooms and env.gate_side * np.dot(p - c, n) < -m   # in a far room, clear of the gate
+        side = env.gate_side if env.box_rooms is env.near_rooms else -env.gate_side   # the side the box comes from
+        past = lambda p, m: env.room_at(p) not in env.box_rooms and side * np.dot(p - c, n) < -m   # in a room beyond, clear of the gate
         team = [a for t in state['teams'].values() for a in t]
         done = (env.delivered[0] or past(env.box_pos[0], env.box_size / 2 + 0.12)) and \
                all(past(env.agent_pos[a], env.agent_radius + 0.08) for a in team)
@@ -126,7 +278,7 @@ class TransportExpert(ExpertPolicy):
             if along < best - 0.01: best, since = along, env.step_count
             crossing[i] = (door, s, best, since)
             if env.gate and door == env.gate_door and not env.gate_open and along > 0:
-                if state is not None: state['at_gate'] = True                 # waiting: the holder must come
+                if state is not None: state['at_gate'], state['waiting'] = True, env.step_count   # waiting: the holder must come
                 return b - s * n * 1e-4                                       # at a shut gate: wait for it to open
             alone = env.box_needs[i] == 1                                      # one pusher: the box drifts sideways, so steer
             drifted = alone and abs(lat) > 0.04 and along > env.box_size / 2 + env.wall   # off the axis before the wall: line it up again
@@ -142,20 +294,21 @@ class TransportExpert(ExpertPolicy):
         if along > 0.45: return c + s * n * 0.32                              # towards the doorway
         if abs(lat) > 0.015 and along > env.box_size / 2 + env.wall: return b - lat * t   # sideways onto the doorway's axis (not once in it)
         if env.gate and door == env.gate_door and not env.gate_open:          # lined up at a shut gate: wait
-            if state is not None: state['at_gate'] = True                     # (and the holder must come)
+            if state is not None: state['at_gate'], state['waiting'] = True, env.step_count   # (and the holder must come)
             return b - s * n * 1e-4
         crossing[i] = (door, s, along, env.step_count)
         return c - s * n * 0.4                                                # then through, and on until clear of the wall
 
     def _plan(self, env, i, team):
         b, ang, h, r = env.box_pos[i], env.box_angle[i], env.box_size / 2, env.agent_radius
-        target = self._box_target(env, i, self._episode(env))
+        state = self._episode(env)
+        target = self._rescue_target(env, i, team, state) if i in state['rescue'] else self._box_target(env, i, state)
         d = target - b; d = d / (np.linalg.norm(d) + 1e-9)
         perp = np.array([-d[1], d[0]])
         u, v = np.array([math.cos(ang), math.sin(ang)]), np.array([-math.sin(ang), math.cos(ang)])
         extent = h * (abs(d @ u) + abs(d @ v))                               # the box's reach along d
         k = len(team)
-        offsets = (np.arange(k) - (k - 1) / 2) * (2 * r + 0.004)
+        offsets = (np.arange(k) - (k - 1) / 2) * (2 * r + 0.004) + (state['rescue'][i].shift if i in state['rescue'] else 0)
         order = sorted(team, key=lambda a: float((env.agent_pos[a] - b) @ perp))
         slots = {a: b - d * (extent + r + 0.004) + perp * o for a, o in zip(order, offsets)}
         return target, slots
@@ -207,12 +360,25 @@ class TransportExpert(ExpertPolicy):
         v = sum(close); n = np.linalg.norm(v)
         return v / n if n > 1e-6 else np.zeros(2)
 
+    def _random_walk(self, state) -> np.ndarray:
+        "The 'random' behaviour: a smooth random walk."
+        state['walk'] = 0.8 * state['walk'] + 0.6 * self.rng.normal(size=state['walk'].shape)
+        return np.clip(state['walk'], -1, 1).astype(np.float32)
+
+    def _finish(self, state, actions) -> np.ndarray:
+        "The actions with the 'noisy' behaviour's noise, capped at norm 1."
+        out = []
+        for u in actions:
+            u = np.asarray(u, float)
+            if state['behaviour'] == 'noisy': u = u + self.rng.normal(0, self.noise, 2)
+            n = np.linalg.norm(u)
+            out.append((u / n if n > 1 else u).astype(np.float32))
+        return np.stack(out)
+
     def act(self, env) -> np.ndarray:
         "The agents' actions (num_agents, 2); the intent behind them is recorded in the env (its next info), except for 'random'."
         state = self._episode(env)
-        if state['behaviour'] == 'random':                                    # a smooth random walk
-            state['walk'] = 0.8 * state['walk'] + 0.6 * self.rng.normal(size=state['walk'].shape)
-            return np.clip(state['walk'], -1, 1).astype(np.float32)
+        if state['behaviour'] == 'random': return self._random_walk(state)
         intent = self.intent(env)
         if hasattr(env, 'record_intent'): env.record_intent(intent)
         actions = []
@@ -220,7 +386,7 @@ class TransportExpert(ExpertPolicy):
         ready = {}
         for i, team in state['teams'].items():
             _, slots = self._plan(env, i, team)
-            tol = 0.065 if state['pushing'].get(i) else 0.04                     # once pushing, keep on unless someone falls behind
+            tol = 0.065 if state['pushing'].get(i) or i in state['rescue'] else 0.04                     # once pushing, keep on unless someone falls behind
             ready[i] = all(np.linalg.norm(env.agent_pos[a] - slots[a]) < tol for a in team)
             state['pushing'][i] = ready[i]
         for a in range(env.num_agents):
@@ -243,12 +409,8 @@ class TransportExpert(ExpertPolicy):
                 if dist < 1e-3: actions.append((slot - env.agent_pos[a]) / step); continue   # waiting (a shut gate): hold
                 g = float(np.clip(dist / step, 0.15, 1.0))                     # slow down near the target: no overshoot
                 u = (slot + d * step * g - env.agent_pos[a]) / step
+            elif it['box'] in state['rescue']:
+                u = state['rescue'][it['box']].walk(env, a, slot) - env.agent_pos[a]; u = u / max(np.linalg.norm(u), step)
             else: u = self._go(env, a, slot)
             actions.append(u)
-        out = []
-        for u in actions:
-            u = np.asarray(u, float)
-            if state['behaviour'] == 'noisy': u = u + self.rng.normal(0, self.noise, 2)
-            n = np.linalg.norm(u)
-            out.append((u / n if n > 1 else u).astype(np.float32))
-        return np.stack(out)
+        return self._finish(state, actions)

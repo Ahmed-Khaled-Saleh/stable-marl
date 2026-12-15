@@ -6,7 +6,7 @@ Docs: https://Ahmed-Khaled-Saleh.github.io/stable-marl/envs/init.html.md"""
 
 # %% auto #0
 __all__ = ['MultiAgentEnv', 'EnvSpec', 'register', 'make', 'make_env', 'list_envs', 'multigrid', 'rware', 'vmas', 'robofactory',
-           'transport']
+           'transport', 'gatenav']
 
 # %% ../../nbs/envs/02_init.ipynb #e944652b
 from .base import MultiAgentEnv
@@ -16,5 +16,6 @@ from . import rware      # registers the RWARE environments
 from . import vmas       # registers the VMAS environments (created with the `vmas` package)
 from . import robofactory   # registers the RoboFactory environments (created with ManiSkill)
 from . import transport     # registers the transport environments (2-D physics with pymunk)
+from . import gatenav       # registers the gate navigation environments (the same physics)
 
-_all_ = ['MultiAgentEnv', 'EnvSpec', 'register', 'make', 'make_env', 'list_envs', 'multigrid', 'rware', 'vmas', 'robofactory', 'transport']
+_all_ = ['MultiAgentEnv', 'EnvSpec', 'register', 'make', 'make_env', 'list_envs', 'multigrid', 'rware', 'vmas', 'robofactory', 'transport', 'gatenav']

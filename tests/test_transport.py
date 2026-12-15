@@ -247,6 +247,71 @@ def test_pool_and_intent():
     print(f'  pool and intent: one expert drives a pool exactly as alone; World.collect stores the intent, aligned with the action; delivered {succ} of 4')
 
 
+def test_rounds():
+    "Several deliveries per episode: with the gate the box goes back and forth, the same rooms, gate and switch; the holder stays."
+    env = make('TransportGate-3x3-v0', smooth=1, image_size=16, rounds=3, max_steps=2000)
+    for seed in range(5):
+        env.reset(seed=seed); pol = TransportExpert(seed=seed); walls, gate, switch = env._walls(), env.gate_door, env.switch.copy()
+        ends, starts = [], [env.room_at(env.box_pos[0]) in env.near_rooms]; total, left = 0., env._distances.sum()
+        for t in range(env.max_steps):
+            pos = env.agent_pos
+            _, r, term, trunc, info = env.step(dict(enumerate(pol.act(env)))); total += r[0]
+            if info[0]['round'] > len(ends):
+                ends.append(t); assert info[0]['delivered'] == 1 and term[0] == (len(ends) == 3) == info[0]['success']
+                if not term[0]:                                                  # a new box and zone, the agents where they were
+                    b, z = env.room_at(env.box_pos[0]) in env.near_rooms, env.zone_room in env.near_rooms; starts.append(b)
+                    assert b != z and not env.delivered.any() and np.abs(env.agent_pos - pos).max() < 0.12; left += env._distances.sum()
+                    path = env._box_path(); assert env.room_at(env.switch) not in env._rooms_on_way(path)
+            if term[0] or trunc[0]: break
+        assert len(ends) == 3 and starts == [True, False, True], (seed, ends, starts)   # there, back, there again
+        assert env._walls() == walls and env.gate_door == gate and (env.switch == switch).all()
+        short = 3 * np.sqrt(2) * (env.zone_size / 2 - env.box_size / 4)          # a box is delivered before the zone's centre: at most at a corner
+        assert 0 <= 3 + left - total <= short + 1e-6, (total, left)              # the reward: the ways covered, plus 1 per delivery
+    again = make('TransportGate-3x3-v0', smooth=1, image_size=16, rounds=3, max_steps=2000); again.reset(seed=4); pol = TransportExpert(seed=4)
+    for _ in range(ends[-1] + 1): again.step(dict(enumerate(pol.act(again))))
+    assert np.array_equal(again.state(), env.state())                           # reproducible, later rounds too
+    env = TransportEnv(smooth=1, image_size=16, rounds=None, max_steps=400); env.reset(seed=0); pol = TransportExpert(seed=0)   # no gate, until max_steps
+    for t in range(400): _, _, term, trunc, info = env.step(dict(enumerate(pol.act(env)))); assert not term[0] and trunc[0] == (t == 399)
+    assert info[0]['round'] >= 2 and not info[0]['success']
+    env = TransportEnv(boxes=(1,), gate=True, smooth=1, image_size=16, rounds=2); env.reset(seed=0)   # everybody beyond the gate: nobody can open it
+    far = next(r for r in range(4) if r not in env.near_rooms)
+    for a in range(2): env.agent_bodies[a].position = tuple(env.room_centre(far) + [0.15 * a, 0.5])
+    env.box_bodies[0][0].position = tuple(env.zone); _, _, term, trunc, _ = env.step({a: np.zeros(2) for a in range(2)})
+    assert trunc[0] and not term[0]
+    print(f'  rounds: three deliveries in a row in 5 of 5 layouts, the box there and back; without a gate {info[0]["round"]} in 400 steps')
+
+
+def test_floors():
+    from stable_marl.envs.transport.env import BOX_COLOURS, FLOOR, GATE, HIDDEN, ROOM_COLOURS, SWITCH, SWITCH_ON, WALL, ZONE, AGENT_COLOURS
+    rooms, others = np.array(ROOM_COLOURS, float), np.array([*AGENT_COLOURS, *BOX_COLOURS.values(), WALL, HIDDEN, ZONE, GATE, SWITCH, SWITCH_ON], float)
+    d = np.linalg.norm(rooms[:, None] - np.r_[rooms, others][None], axis=2); d[range(9), range(9)] = 999
+    assert len(rooms) == 9 and d.min() > 40, d.min()
+    plain, env = (make('TransportGate-3x3-v0', smooth=1, floors=f) for f in ('plain', 'rooms')); o, _ = plain.reset(seed=0); q, _ = env.reset(seed=0)
+    assert np.array_equal(plain.state(), env.state())
+    for a in range(2):
+        here = np.array(ROOM_COLOURS[env.room_at(env.agent_pos[a])])
+        changed = (o[a]['pixels'] != q[a]['pixels']).any(-1)
+        assert (o[a]['pixels'][changed] == FLOOR).all() and (q[a]['pixels'] == here).all(-1).sum() > 1000   # only the floor changes
+        assert not (q[a]['pixels'] == FLOOR).all(-1).any()
+    print(f'  floors: a tint for each of 9 rooms, at least {d.min():.0f} (RGB distance) from each other and from everything drawn')
+
+
+def test_jammed_box():
+    "A box left against a wall beside a doorway, where the usual push has no place: the expert gets it out."
+    patience, done = TransportExpert.PATIENCE, {}
+    try:
+        for TransportExpert.PATIENCE in (patience, 10 ** 9):                     # with and without the recovery
+            n = 0
+            for seed in (6, 16, 19):                                              # layouts where it jams in a later round
+                env = make('TransportGate-3x3-v0', smooth=1, image_size=16, rounds=None, max_steps=1000); env.reset(seed=seed); pol = TransportExpert(seed=seed)
+                for _ in range(1000): _, _, _, _, info = env.step(dict(enumerate(pol.act(env))))
+                n += info[0]['round']
+            done[TransportExpert.PATIENCE] = n
+    finally: TransportExpert.PATIENCE = patience
+    assert done[patience] >= done[10 ** 9] + 4, done
+    print(f'  jammed box: {done[patience]} deliveries in 3 x 1000 steps with the recovery, {done[10 ** 9]} without')
+
+
 def env_colour(a):
     from stable_marl.envs.transport.env import AGENT_COLOURS
     return AGENT_COLOURS[a]
@@ -278,6 +343,9 @@ if __name__ == '__main__':
     test_expert()
     test_gate()
     test_three_agents()
+    test_rounds()
+    test_floors()
+    test_jammed_box()
     test_bad_actions()
     test_pool_and_intent()
     print('All transport tests passed.')

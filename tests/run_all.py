@@ -31,6 +31,7 @@ TESTS = [
     ('variations / goals', ['test_variations.py']),
     ('room maze', ['test_roommaze.py']),
     ('transport', ['test_transport.py']),
+    ('gate navigation', ['test_gatenav.py']),
     ('robofactory', ['test_robofactory.py']),
     ('planning', ['test_planning.py']),
     ('world models', ['test_wm.py']),
